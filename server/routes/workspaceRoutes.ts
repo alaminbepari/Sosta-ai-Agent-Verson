@@ -1,0 +1,2574 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import { z } from 'zod';
+import {
+  GUEST_FREE_CHAT_LIMIT,
+  calculatePlanEffectivePricing,
+  calculateRequestCredits,
+  canAccessModel,
+  checkDailyRequestQuota,
+  estimateProviderCostUsd,
+  estimateTokenCount,
+  evaluateGuestChatQuota,
+  isGuestEligibleModel,
+  validateAttachmentLimits,
+  validateStudioModelAvailability,
+  verifySslCommerzValidationPayload,
+} from '../../shared/billingLogic';
+import type {
+  AIModelRecord,
+  AttachmentPayload,
+  ChatMessage,
+  Conversation,
+  MediaGalleryItem,
+  SubscriptionPlanRecord,
+} from '../../shared/types';
+import {
+  buildManualGatewaySessionKey,
+  calculateManualBdtAmount,
+  filterVisibleAutomatedGateways,
+  isAutomatedGatewayEnabled,
+  isManualMethodReady,
+  parseManualPaymentMetadata,
+  validateBdMobileNumber,
+  validateTrxId,
+} from '../../shared/manualPaymentLogic';
+import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
+import {
+  db,
+  getAutomatedGatewayConfig,
+  getManualPaymentConfig,
+  getPromoCampaignConfig,
+  getRuntimeConfig,
+  getSystemSettings,
+} from '../db';
+import {
+  buildModeSystemInstruction,
+  enhanceVideoPromptWithGemini,
+  enhanceVideoPromptWithOpenRouter,
+  isProviderEnvConfigured,
+  routeImageGeneration,
+  routeStreamingCompletion,
+  routeVideoGeneration,
+  synthesizeSpeechWithGemini,
+  transcribeAudioWithGemini,
+} from '../aiRouter';
+import {
+  detectLanguageMetadata,
+  normalizeAudioMimeType,
+  stripMarkdownForSpeech,
+} from '../../src/lib/voiceUtils';
+import {
+  adjustCreditsAtomic,
+  deductCreditsAtomic,
+  refreshUserBillingCycleIfDue,
+} from '../creditService';
+import {
+  activateVerifiedSubscriptionPayment,
+  executeAndVerifyBkashPayment,
+  getPaymentGatewayStatuses,
+  initiateGatewayCheckout,
+} from '../paymentService';
+import {
+  createRateLimiter,
+  optionalAuth,
+  requireAuth,
+  verifyStripeWebhookSignature,
+} from '../security';
+import { parseBase64DataUrl, parseByteRangeHeader } from '../mediaUtils';
+import { extractDocumentTextFromBuffer } from '../fileExtractor';
+import { loadUserProfile } from './authRoutes';
+
+export const workspaceRouter = Router();
+
+const aiRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 40,
+  keyPrefix: 'ai',
+});
+
+const voiceRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  keyPrefix: 'voice',
+});
+
+const manualPaymentRateLimit = createRateLimiter({
+  windowMs: 10 * 60_000,
+  maxRequests: 10,
+  keyPrefix: 'manual-pay',
+});
+
+function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
+  return {
+    id: String(r.id),
+    slug: String(r.slug),
+    name: String(r.name),
+    targetAudience: String(r.target_audience ?? ''),
+    monthlyPriceUsd: Number(r.monthly_price_usd),
+    yearlyPriceUsd: Number(r.yearly_price_usd),
+    monthlyCredits: Number(r.monthly_credits),
+    allowedModelIds: JSON.parse(String(r.allowed_model_ids_json || '[]')),
+    maxInputTokens: Number(r.max_input_tokens),
+    maxOutputTokens: Number(r.max_output_tokens),
+    maxFileSizeMb: Number(r.max_file_size_mb),
+    dailyRequestLimit: Number(r.daily_request_limit),
+    features: JSON.parse(String(r.features_json || '[]')),
+    tierLevel: Number(r.tier_level),
+    isActive: Boolean(r.is_active),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapModelRow(
+  r: Record<string, unknown>,
+  plan?: SubscriptionPlanRecord
+): AIModelRecord {
+  const providerSlug = String(r.provider_slug) as AIModelRecord['providerSlug'];
+  const envKeyName = String(r.env_key_name);
+  const model: AIModelRecord = {
+    id: String(r.id),
+    providerId: String(r.provider_id),
+    providerSlug,
+    providerName: String(r.provider_name),
+    providerConfigured: isProviderEnvConfigured(envKeyName),
+    providerActive: Boolean(r.provider_active),
+    modelKey: String(r.model_key),
+    displayName: String(r.display_name),
+    description: String(r.description ?? ''),
+    capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+    creditCostBase: Number(r.credit_cost_base),
+    creditCostPer1kTokens: Number(r.credit_cost_per_1k_tokens),
+    providerInputCostPer1m: Number(r.provider_input_cost_per_1m),
+    providerOutputCostPer1m: Number(r.provider_output_cost_per_1m),
+    maxInputTokens: Number(r.max_input_tokens),
+    maxOutputTokens: Number(r.max_output_tokens),
+    minPlanTier: Number(r.min_plan_tier),
+    isActive: Boolean(r.is_active),
+  };
+  if (plan) {
+    model.accessibleOnCurrentPlan = canAccessModel(plan, model).allowed;
+  }
+  return model;
+}
+
+// Public branding & pricing catalog (for Landing Page + Billing)
+workspaceRouter.get('/public/catalog', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const planRows = db
+    .prepare('SELECT * FROM subscription_plans WHERE is_active = 1 ORDER BY tier_level ASC')
+    .all() as Array<Record<string, unknown>>;
+  const modelRows = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.is_active = 1 AND p.is_active = 1
+       ORDER BY m.min_plan_tier ASC, m.display_name ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const settings = getSystemSettings();
+  const { globalSystemPrompt: _hiddenPrompt, ...publicRuntimeConfig } = getRuntimeConfig();
+  const visibleModels = modelRows
+    .map((r) => mapModelRow(r))
+    .filter((m) => isModelVisibleForFamilySettings(m, publicRuntimeConfig.providerFamilyVisibility));
+
+  res.json({
+    plans: planRows.map(mapPlanRow),
+    models: visibleModels,
+    branding: {
+      siteName: settings.siteName || 'SostaAI',
+      tagline: settings.tagline || 'One Workspace. Multiple AI Models.',
+      supportEmail: settings.supportEmail || 'support@sostaai.com',
+    },
+    runtimeConfig: publicRuntimeConfig,
+    bdtRate: getManualPaymentConfig().bdtRate,
+  });
+});
+
+function isProviderActiveBySlug(slug: string): boolean {
+  const row = db
+    .prepare('SELECT is_active FROM ai_providers WHERE slug = ?')
+    .get(slug) as { is_active: number } | undefined;
+  return Boolean(row?.is_active);
+}
+
+function enforceMaintenanceGate(
+  req: import('express').Request,
+  res: import('express').Response
+): boolean {
+  const runtime = getRuntimeConfig();
+  if (runtime.maintenanceMode && req.authUser?.role !== 'admin') {
+    res.status(503).json({
+      code: 'MAINTENANCE_MODE',
+      error: runtime.maintenanceMessage,
+    });
+    return true;
+  }
+  return false;
+}
+
+function getDailyUserRequestCount(userId: string): number {
+  const todayStart = new Date();
+  todayStart.setUTCHours(0, 0, 0, 0);
+  return (
+    db
+      .prepare('SELECT COUNT(*) as c FROM usage_logs WHERE user_id = ? AND created_at >= ?')
+      .get(userId, todayStart.toISOString()) as { c: number }
+  ).c;
+}
+
+function composeSystemInstruction(
+  mode: 'chat' | 'writing' | 'coding' | 'file',
+  modeOptions?: Record<string, string>,
+  isVoiceMode = false
+): string {
+  const base = buildModeSystemInstruction(mode, modeOptions, isVoiceMode);
+  const globalPrompt = getRuntimeConfig().globalSystemPrompt;
+  return globalPrompt ? `${base}\n\nGlobal platform instructions:\n${globalPrompt}` : base;
+}
+
+// Guest Trial Chat Helpers (Server-enforced 5 free chats before login/signup; chat-only mode)
+function getGuestTrackingKeys(req: import('express').Request): string[] {
+  const keys: string[] = [];
+  const rawIp =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.ip) || 'unknown';
+  const ipHash = crypto.createHash('sha256').update(`zelora-guest-ip:${rawIp}`).digest('hex').slice(0, 32);
+  keys.push(`ip:${ipHash}`);
+
+  const clientHeader = typeof req.headers['x-guest-id'] === 'string' ? req.headers['x-guest-id'].trim() : '';
+  if (/^[a-zA-Z0-9_-]{8,80}$/.test(clientHeader)) {
+    keys.push(`gid:${clientHeader}`);
+  }
+  return keys;
+}
+
+function getGuestChatCount(keys: string[]): number {
+  let maxCount = 0;
+  const stmt = db.prepare('SELECT chat_count FROM guest_usage WHERE guest_key = ?');
+  for (const key of keys) {
+    const row = stmt.get(key) as { chat_count: number } | undefined;
+    if (row && row.chat_count > maxCount) {
+      maxCount = row.chat_count;
+    }
+  }
+  return maxCount;
+}
+
+const incrementGuestChatCount = db.transaction((keys: string[]): number => {
+  const current = getGuestChatCount(keys);
+  const nextCount = current + 1;
+  const nowIso = new Date().toISOString();
+  const upsert = db.prepare(`
+    INSERT INTO guest_usage (guest_key, chat_count, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(guest_key) DO UPDATE SET
+      chat_count = MAX(guest_usage.chat_count, excluded.chat_count),
+      updated_at = excluded.updated_at
+  `);
+  for (const key of keys) {
+    upsert.run(key, nextCount, nowIso);
+  }
+  return nextCount;
+});
+
+workspaceRouter.get('/chat/guest-status', (req, res) => {
+  const runtime = getRuntimeConfig();
+  const limit = runtime.guestChatEnabled ? runtime.guestChatLimit : 0;
+  const keys = getGuestTrackingKeys(req);
+  const used = getGuestChatCount(keys);
+  const quota = evaluateGuestChatQuota(used, limit);
+  res.json(quota);
+});
+
+const guestStreamSchema = z.object({
+  content: z.string().min(1).max(20_000),
+  modelId: z.string().min(1).max(120).optional(),
+  mode: z.enum(['chat', 'writing', 'coding']).default('chat'),
+  modeOptions: z.record(z.string(), z.string()).optional(),
+  isVoiceMode: z.boolean().optional(),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(20_000),
+      })
+    )
+    .max(12)
+    .optional(),
+});
+
+workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+
+  const runtime = getRuntimeConfig();
+  if (!runtime.guestChatEnabled || runtime.guestChatLimit <= 0) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: 'Guest chat is currently disabled. Please sign in or create a free account to chat.',
+      allowed: false,
+      used: 0,
+      remaining: 0,
+      limit: 0,
+    });
+    return;
+  }
+
+  const parsed = guestStreamSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat message.' });
+    return;
+  }
+
+  const activeGuestLimit = runtime.guestChatLimit ?? GUEST_FREE_CHAT_LIMIT;
+  const keys = getGuestTrackingKeys(req);
+  const usedBefore = getGuestChatCount(keys);
+  const quotaCheck = evaluateGuestChatQuota(usedBefore, activeGuestLimit);
+
+  if (!quotaCheck.allowed) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: `You have used all ${activeGuestLimit} free guest chats. Log in or sign up for free to continue.`,
+      ...quotaCheck,
+    });
+    return;
+  }
+
+  const requestedModelId = parsed.data.modelId?.trim();
+  const fallbackModelId = runtime.defaultNewUserModelId || 'mdl-or-free-router';
+
+  const loadModelForGuest = (id: string) =>
+    db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
+      )
+      .get(id) as Record<string, unknown> | undefined;
+
+  let modelRow = loadModelForGuest(requestedModelId || fallbackModelId);
+  if (modelRow) {
+    const candidate = mapModelRow(modelRow);
+    const familyAllowed = isModelVisibleForFamilySettings(
+      candidate,
+      runtime.providerFamilyVisibility
+    );
+    if (!familyAllowed) {
+      if (requestedModelId) {
+        res.status(503).json({
+          error:
+            'This AI provider is currently disabled by the administrator. Please choose another provider.',
+        });
+        return;
+      }
+      modelRow = undefined;
+    } else if (!isGuestEligibleModel(candidate)) {
+      if (requestedModelId) {
+        res.status(403).json({
+          error:
+            'Guest trial chats are limited to Free-tier chat models. Sign in or upgrade to access this model.',
+        });
+        return;
+      }
+      modelRow = undefined;
+    }
+  }
+
+  if (!modelRow && !requestedModelId) {
+    const freeChatRows = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0
+         ORDER BY CASE WHEN m.id = 'mdl-or-free-router' THEN 0 ELSE 1 END, m.display_name ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    modelRow = freeChatRows.find((r) => {
+      const m = mapModelRow(r);
+      return (
+        isGuestEligibleModel(m) &&
+        isModelVisibleForFamilySettings(m, runtime.providerFamilyVisibility)
+      );
+    });
+  }
+
+  if (!modelRow) {
+    res.status(503).json({ error: 'Selected AI model is currently unavailable. Please choose another model.' });
+    return;
+  }
+
+  const model = mapModelRow(modelRow);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, payload: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  const startedAt = Date.now();
+  const systemInstruction = composeSystemInstruction(
+    parsed.data.mode,
+    parsed.data.modeOptions,
+    Boolean(parsed.data.isVoiceMode)
+  );
+  const historyMessages = (parsed.data.history ?? []).slice(-10).map((m) => ({
+    role: m.role,
+    content: m.content,
+    attachments: [] as AttachmentPayload[],
+  }));
+  const routerMessages = [
+    ...historyMessages,
+    { role: 'user' as const, content: parsed.data.content, attachments: [] as AttachmentPayload[] },
+  ];
+
+  sendEvent('meta', {
+    modelId: model.id,
+    modelName: model.displayName,
+    used: usedBefore,
+    limit: activeGuestLimit,
+  });
+
+  try {
+    const result = await routeStreamingCompletion({
+      providerSlug: model.providerSlug,
+      baseUrl: String(modelRow.base_url),
+      envKeyName: String(modelRow.env_key_name),
+      modelKey: model.modelKey,
+      messages: routerMessages,
+      systemInstruction,
+      maxOutputTokens: Math.min(2048, model.maxOutputTokens),
+      maxRetries: Number(modelRow.max_retries ?? 2),
+      signal: abortController.signal,
+      onChunk: (delta) => {
+        sendEvent('chunk', { text: delta });
+      },
+    });
+
+    const newUsedCount = incrementGuestChatCount(keys);
+    const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
+
+    sendEvent('done', {
+      assistantMessageId: 'guest-msg-' + crypto.randomUUID(),
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+      latencyMs: Date.now() - startedAt,
+      ...updatedQuota,
+    });
+    res.end();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'AI generation failed.';
+    sendEvent('error', { error: message });
+    res.end();
+  }
+});
+
+// Authenticated Models list with plan eligibility
+workspaceRouter.get('/models', requireAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const planRow = db
+    .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+    .get(req.authUser!.plan_id) as Record<string, unknown> | undefined;
+  const plan = planRow ? mapPlanRow(planRow) : undefined;
+  const runtime = getRuntimeConfig();
+
+  const modelRows = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.is_active = 1 AND p.is_active = 1
+       ORDER BY m.min_plan_tier ASC, p.name ASC, m.display_name ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const visibleModels = modelRows
+    .map((r) => mapModelRow(r, plan))
+    .filter((m) => isModelVisibleForFamilySettings(m, runtime.providerFamilyVisibility));
+
+  res.json({ models: visibleModels });
+});
+
+// Projects CRUD
+workspaceRouter.get('/projects', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT p.*, (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id) as conversation_count
+       FROM projects p
+       WHERE p.user_id = ?
+       ORDER BY p.updated_at DESC`
+    )
+    .all(req.authUser!.id) as Array<Record<string, unknown>>;
+
+  res.json({
+    projects: rows.map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      name: String(r.name),
+      conversationCount: Number(r.conversation_count ?? 0),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    })),
+  });
+});
+
+const createProjectSchema = z.object({
+  name: z.string().min(1).max(80),
+});
+
+workspaceRouter.post('/projects', requireAuth, (req, res) => {
+  const parsed = createProjectSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Project name must be between 1 and 80 characters.' });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const id = 'proj-' + crypto.randomUUID();
+  const name = parsed.data.name.trim();
+
+  db.prepare(`
+    INSERT INTO projects (id, user_id, name, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(id, req.authUser!.id, name, nowIso, nowIso);
+
+  res.status(201).json({
+    project: {
+      id,
+      userId: req.authUser!.id,
+      name,
+      conversationCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+});
+
+workspaceRouter.delete('/projects/:id', requireAuth, (req, res) => {
+  const result = db
+    .prepare('DELETE FROM projects WHERE id = ? AND user_id = ?')
+    .run(req.params.id, req.authUser!.id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Conversations CRUD
+workspaceRouter.get('/conversations', requireAuth, (req, res) => {
+  const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const savedOnly = req.query.saved === '1';
+  const projectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+
+  let sql = `
+    SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count
+    FROM conversations c
+    WHERE c.user_id = ?
+  `;
+  const params: unknown[] = [req.authUser!.id];
+
+  if (savedOnly) {
+    sql += ' AND c.is_saved = 1';
+  }
+  if (projectId) {
+    sql += ' AND c.project_id = ?';
+    params.push(projectId);
+  }
+  if (search) {
+    sql += ' AND c.title LIKE ?';
+    params.push(`%${search}%`);
+  }
+  sql += ' ORDER BY c.is_pinned DESC, c.updated_at DESC LIMIT 100';
+
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  const conversations: Conversation[] = rows.map((r) => ({
+    id: String(r.id),
+    userId: String(r.user_id),
+    title: String(r.title),
+    mode: String(r.mode) as Conversation['mode'],
+    modelId: String(r.model_id),
+    isSaved: Boolean(r.is_saved),
+    isPinned: Boolean(r.is_pinned),
+    projectId: r.project_id ? String(r.project_id) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+    messageCount: Number(r.message_count ?? 0),
+  }));
+  res.json({ conversations });
+});
+
+const createConversationSchema = z.object({
+  title: z.string().min(1).max(160).optional(),
+  mode: z.enum(['chat', 'writing', 'coding', 'file']).default('chat'),
+  modelId: z.string().min(1).max(100).optional(),
+  projectId: z.string().min(1).max(100).nullable().optional(),
+});
+
+workspaceRouter.post('/conversations', requireAuth, (req, res) => {
+  const parsed = createConversationSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid conversation parameters.' });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const id = 'conv-' + crypto.randomUUID();
+  const title = parsed.data.title?.trim() || 'New Conversation';
+  const modelId = parsed.data.modelId || req.authUser!.default_model_id || 'mdl-or-free-router';
+  const projectId = parsed.data.projectId ?? null;
+  if (projectId) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(projectId, req.authUser!.id);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+  }
+
+  db.prepare(`
+    INSERT INTO conversations (id, user_id, title, mode, model_id, is_saved, is_pinned, project_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+  `).run(id, req.authUser!.id, title, parsed.data.mode, modelId, projectId, nowIso, nowIso);
+
+  res.status(201).json({
+    conversation: {
+      id,
+      userId: req.authUser!.id,
+      title,
+      mode: parsed.data.mode,
+      modelId,
+      isSaved: false,
+      isPinned: false,
+      projectId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      messageCount: 0,
+    },
+  });
+});
+
+workspaceRouter.get('/conversations/:id', requireAuth, (req, res) => {
+  const conv = db
+    .prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?')
+    .get(req.params.id, req.authUser!.id) as Record<string, unknown> | undefined;
+
+  if (!conv) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+
+  const msgRows = db
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC')
+    .all(req.params.id) as Array<Record<string, unknown>>;
+
+  const messages: ChatMessage[] = msgRows.map((m) => ({
+    id: String(m.id),
+    conversationId: String(m.conversation_id),
+    role: String(m.role) as ChatMessage['role'],
+    content: String(m.content),
+    modelId: m.model_id ? String(m.model_id) : null,
+    attachments: JSON.parse(String(m.attachments_json || '[]')),
+    inputTokens: Number(m.input_tokens),
+    outputTokens: Number(m.output_tokens),
+    creditsCharged: Number(m.credits_charged),
+    createdAt: String(m.created_at),
+  }));
+
+  res.json({
+    conversation: {
+      id: String(conv.id),
+      userId: String(conv.user_id),
+      title: String(conv.title),
+      mode: String(conv.mode),
+      modelId: String(conv.model_id),
+      isSaved: Boolean(conv.is_saved),
+      isPinned: Boolean(conv.is_pinned),
+      projectId: conv.project_id ? String(conv.project_id) : null,
+      createdAt: String(conv.created_at),
+      updatedAt: String(conv.updated_at),
+    },
+    messages,
+  });
+});
+
+const patchConversationSchema = z.object({
+  title: z.string().min(1).max(160).optional(),
+  isSaved: z.boolean().optional(),
+  isPinned: z.boolean().optional(),
+  projectId: z.string().min(1).max(100).nullable().optional(),
+  modelId: z.string().min(1).max(100).optional(),
+});
+
+workspaceRouter.patch('/conversations/:id', requireAuth, (req, res) => {
+  const parsed = patchConversationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid conversation update.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id FROM conversations WHERE id = ? AND user_id = ?')
+    .get(req.params.id, req.authUser!.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  if (parsed.data.title !== undefined) {
+    db.prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.title.trim(),
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.isSaved !== undefined) {
+    db.prepare('UPDATE conversations SET is_saved = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.isSaved ? 1 : 0,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.isPinned !== undefined) {
+    db.prepare('UPDATE conversations SET is_pinned = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.isPinned ? 1 : 0,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.projectId !== undefined && parsed.data.projectId !== null) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(parsed.data.projectId, req.authUser!.id);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+  }
+  if (parsed.data.modelId !== undefined) {
+    const validModel = db
+      .prepare('SELECT id FROM ai_models WHERE id = ? AND is_active = 1')
+      .get(parsed.data.modelId);
+    if (!validModel) {
+      res.status(400).json({ error: 'Selected AI model is unavailable.' });
+      return;
+    }
+  }
+
+  if (parsed.data.projectId !== undefined) {
+    db.prepare('UPDATE conversations SET project_id = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.projectId,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.modelId !== undefined) {
+    db.prepare('UPDATE conversations SET model_id = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.modelId,
+      nowIso,
+      req.params.id
+    );
+  }
+
+  const updated = db
+    .prepare('SELECT * FROM conversations WHERE id = ?')
+    .get(req.params.id) as Record<string, unknown>;
+  res.json({
+    conversation: {
+      id: String(updated.id),
+      userId: String(updated.user_id),
+      title: String(updated.title),
+      mode: String(updated.mode),
+      modelId: String(updated.model_id),
+      isSaved: Boolean(updated.is_saved),
+      isPinned: Boolean(updated.is_pinned),
+      projectId: updated.project_id ? String(updated.project_id) : null,
+      createdAt: String(updated.created_at),
+      updatedAt: String(updated.updated_at),
+    },
+  });
+});
+
+workspaceRouter.delete('/conversations/:id', requireAuth, (req, res) => {
+  const result = db
+    .prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?')
+    .run(req.params.id, req.authUser!.id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Streaming Multi-Model Chat Route (SSE)
+const streamChatSchema = z.object({
+  conversationId: z.string().min(1).optional(),
+  projectId: z.string().min(1).max(100).nullable().optional(),
+  modelId: z.string().min(1),
+  mode: z.enum(['chat', 'writing', 'coding', 'file']).default('chat'),
+  content: z.string().min(1).max(120_000),
+  modeOptions: z.record(z.string(), z.string()).optional(),
+  attachments: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string().max(255),
+        mimeType: z.string().max(120),
+        sizeBytes: z.number().int().nonnegative(),
+        kind: z.enum(['image', 'text']),
+        dataBase64: z.string().optional(),
+        textContent: z.string().optional(),
+      })
+    )
+    .max(5)
+    .optional(),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+  replaceFromMessageId: z.string().optional(),
+  regenerate: z.boolean().optional(),
+  isVoiceMode: z.boolean().optional(),
+});
+
+workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+
+  const parsed = streamChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat request.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  refreshUserBillingCycleIfDue(userId);
+
+  const userRow = db
+    .prepare('SELECT id, credits_balance, plan_id FROM users WHERE id = ?')
+    .get(userId) as { id: string; credits_balance: number; plan_id: string } | undefined;
+  const planRow = db
+    .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+    .get(userRow?.plan_id) as Record<string, unknown> | undefined;
+
+  if (!userRow || !planRow) {
+    res.status(404).json({ error: 'Account or subscription plan not found.' });
+    return;
+  }
+  const plan = mapPlanRow(planRow);
+
+  // Enforce daily request limit
+  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
+  if (!dailyQuota.allowed) {
+    res.status(429).json({
+      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
+    });
+    return;
+  }
+
+  // Validate attachments against admin kill-switch & plan file size limits
+  const attachments: AttachmentPayload[] = parsed.data.attachments ?? [];
+  if (attachments.length > 0) {
+    if (!getRuntimeConfig().fileUploadEnabled && req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'File uploads are currently disabled by the administrator.' });
+      return;
+    }
+    const attCheck = validateAttachmentLimits(attachments, plan.maxFileSizeMb);
+    if (!attCheck.valid) {
+      res.status(400).json({ error: attCheck.error });
+      return;
+    }
+  }
+
+  // Load model + provider
+  const modelRow = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+              p.env_key_name, p.is_active as provider_active, p.max_retries
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.id = ?`
+    )
+    .get(parsed.data.modelId) as Record<string, unknown> | undefined;
+
+  if (!modelRow) {
+    res.status(404).json({ error: 'Selected AI model not found.' });
+    return;
+  }
+
+  const model = mapModelRow(modelRow, plan);
+  const runtimeCfg = getRuntimeConfig();
+  if (!isModelVisibleForFamilySettings(model, runtimeCfg.providerFamilyVisibility)) {
+    res.status(503).json({
+      error:
+        'This AI provider is currently disabled by the administrator. Please choose another provider.',
+    });
+    return;
+  }
+  const availability = validateStudioModelAvailability(model, 'chat');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
+    return;
+  }
+
+  const access = canAccessModel(plan, model);
+  if (!access.allowed) {
+    res.status(403).json({ error: access.reason });
+    return;
+  }
+
+  // Validate conversation and project ownership BEFORE reserving credits so invalid requests never lose credits
+  let conversationId = parsed.data.conversationId;
+  if (conversationId) {
+    const ownConv = db
+      .prepare('SELECT id FROM conversations WHERE id = ? AND user_id = ?')
+      .get(conversationId, userId);
+    if (!ownConv) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+  } else if (parsed.data.projectId) {
+    const ownedProject = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND user_id = ?')
+      .get(parsed.data.projectId, userId);
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+  }
+
+  const minRequiredCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
+  const reservationKey = `reserve:${idempotencyKey}`;
+  const reservation = deductCreditsAtomic({
+    userId,
+    amount: minRequiredCredits,
+    description: `${model.displayName} (${parsed.data.mode}) — base request reservation`,
+    idempotencyKey: reservationKey,
+  });
+  if (!reservation.ok) {
+    res.status(402).json({
+      error: `Insufficient credits (${userRow.credits_balance} left). This model requires at least ${minRequiredCredits} credit(s). Upgrade your plan or contact support.`,
+    });
+    return;
+  }
+
+  // Ensure or create conversation
+  const nowIso = new Date().toISOString();
+  if (conversationId) {
+    db.prepare('UPDATE conversations SET model_id = ?, updated_at = ? WHERE id = ?').run(
+      model.id,
+      nowIso,
+      conversationId
+    );
+  } else {
+    conversationId = 'conv-' + crypto.randomUUID();
+    const autoTitle = parsed.data.content.replace(/\s+/g, ' ').trim().slice(0, 62) || 'New Conversation';
+    db.prepare(`
+      INSERT INTO conversations (id, user_id, title, mode, model_id, is_saved, is_pinned, project_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+    `).run(
+      conversationId,
+      userId,
+      autoTitle,
+      parsed.data.mode,
+      model.id,
+      parsed.data.projectId ?? null,
+      nowIso,
+      nowIso
+    );
+  }
+
+  // Handle edit-previous-message or regenerate
+  if (parsed.data.replaceFromMessageId) {
+    const targetMsg = db
+      .prepare('SELECT created_at FROM messages WHERE id = ? AND conversation_id = ?')
+      .get(parsed.data.replaceFromMessageId, conversationId) as { created_at: string } | undefined;
+    if (targetMsg) {
+      db.prepare('DELETE FROM messages WHERE conversation_id = ? AND created_at >= ?').run(
+        conversationId,
+        targetMsg.created_at
+      );
+    }
+  } else if (parsed.data.regenerate) {
+    const lastAssistant = db
+      .prepare(
+        "SELECT id FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1"
+      )
+      .get(conversationId) as { id: string } | undefined;
+    if (lastAssistant) {
+      db.prepare('DELETE FROM messages WHERE id = ?').run(lastAssistant.id);
+    }
+  }
+
+  // Persist user message (unless regenerating the last assistant response)
+  let userMessageId: string | null = null;
+  if (!parsed.data.regenerate) {
+    userMessageId = 'msg-' + crypto.randomUUID();
+    const estInput = estimateTokenCount(parsed.data.content);
+    db.prepare(`
+      INSERT INTO messages (
+        id, conversation_id, role, content, model_id, attachments_json,
+        input_tokens, output_tokens, credits_charged, created_at
+      ) VALUES (?, ?, 'user', ?, ?, ?, ?, 0, 0, ?)
+    `).run(
+      userMessageId,
+      conversationId,
+      parsed.data.content,
+      model.id,
+      JSON.stringify(
+        attachments.map((a) => ({
+          ...a,
+          // Keep full textContent bounded in DB storage; images capped
+          textContent: a.textContent?.slice(0, 32000),
+          dataBase64: a.kind === 'image' ? a.dataBase64 : undefined,
+        }))
+      ),
+      estInput,
+      nowIso
+    );
+  }
+
+  // Build context history (last 20 messages)
+  const historyRows = db
+    .prepare('SELECT role, content, attachments_json FROM messages WHERE conversation_id = ? ORDER BY created_at ASC')
+    .all(conversationId) as Array<{ role: 'user' | 'assistant' | 'system'; content: string; attachments_json: string }>;
+
+  const routerMessages = historyRows.slice(-20).map((m) => ({
+    role: m.role,
+    content: m.content,
+    attachments: JSON.parse(m.attachments_json || '[]') as AttachmentPayload[],
+  }));
+
+  // Set up SSE headers
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, payload: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  const startedAt = Date.now();
+  const systemInstruction = composeSystemInstruction(
+    parsed.data.mode,
+    parsed.data.modeOptions,
+    Boolean(parsed.data.isVoiceMode)
+  );
+
+  sendEvent('meta', { conversationId, userMessageId, modelId: model.id, modelName: model.displayName });
+
+  try {
+    const result = await routeStreamingCompletion({
+      providerSlug: model.providerSlug,
+      baseUrl: String(modelRow.base_url),
+      envKeyName: String(modelRow.env_key_name),
+      modelKey: model.modelKey,
+      messages: routerMessages,
+      systemInstruction,
+      maxOutputTokens: Math.min(plan.maxOutputTokens, model.maxOutputTokens),
+      maxRetries: Number(modelRow.max_retries ?? 2),
+      signal: abortController.signal,
+      onChunk: (delta) => {
+        sendEvent('chunk', { text: delta });
+      },
+    });
+
+    const latencyMs = Date.now() - startedAt;
+    const creditsUsed = calculateRequestCredits({
+      creditCostBase: model.creditCostBase,
+      creditCostPer1kTokens: model.creditCostPer1kTokens,
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+    });
+    const estimatedCostUsd = estimateProviderCostUsd({
+      providerInputCostPer1m: model.providerInputCostPer1m,
+      providerOutputCostPer1m: model.providerOutputCostPer1m,
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+    });
+
+    const extraCredits = Math.max(0, creditsUsed - minRequiredCredits);
+    let finalBalance = reservation.balanceAfter;
+    let totalCharged = minRequiredCredits;
+
+    if (extraCredits > 0) {
+      const extraDeduction = deductCreditsAtomic({
+        userId,
+        amount: extraCredits,
+        description: `${model.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
+        idempotencyKey,
+      });
+      if (extraDeduction.ok) {
+        finalBalance = extraDeduction.balanceAfter;
+        totalCharged = minRequiredCredits + extraCredits;
+      }
+    }
+
+    const assistantMsgId = 'msg-' + crypto.randomUUID();
+    const completedIso = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, conversation_id, role, content, model_id, attachments_json,
+        input_tokens, output_tokens, credits_charged, created_at
+      ) VALUES (?, ?, 'assistant', ?, ?, '[]', ?, ?, ?, ?)
+    `).run(
+      assistantMsgId,
+      conversationId,
+      result.fullText || (abortController.signal.aborted ? '[Generation stopped]' : ''),
+      model.id,
+      result.inputTokens,
+      result.outputTokens,
+      totalCharged,
+      completedIso
+    );
+
+    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(completedIso, conversationId);
+
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      conversationId,
+      model.id,
+      model.providerSlug,
+      parsed.data.mode,
+      result.inputTokens,
+      result.outputTokens,
+      totalCharged,
+      estimatedCostUsd,
+      latencyMs,
+      abortController.signal.aborted ? 'aborted' : 'success',
+      idempotencyKey,
+      completedIso
+    );
+
+    sendEvent('done', {
+      conversationId,
+      assistantMessageId: assistantMsgId,
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+      creditsUsed: totalCharged,
+      creditsBalance: finalBalance,
+      latencyMs,
+    });
+    res.end();
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : 'AI generation failed.';
+    // Auto-refund the reserved base credits when generation fails
+    adjustCreditsAtomic({
+      userId,
+      delta: minRequiredCredits,
+      type: 'refund',
+      description: `Refund: ${model.displayName} (${parsed.data.mode}) failed`,
+      idempotencyKey: `refund:${reservationKey}`,
+    });
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 'error', ?, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      conversationId,
+      model.id,
+      model.providerSlug,
+      parsed.data.mode,
+      latencyMs,
+      message.slice(0, 400),
+      idempotencyKey,
+      new Date().toISOString()
+    );
+
+    sendEvent('error', { error: message });
+    res.end();
+  }
+});
+
+// Multilingual Voice Audio Transcription (Gemini 3.5 Transcribe — Auto Language Detection)
+const voiceTranscribeSchema = z.object({
+  audioBase64: z.string().min(16).max(10_500_000),
+  mimeType: z.string().min(3).max(120).optional(),
+});
+
+function enforceVoiceAuthOrGuestQuota(
+  req: import('express').Request,
+  res: import('express').Response
+): boolean {
+  if (req.authUser) return false;
+  const runtime = getRuntimeConfig();
+  if (!runtime.guestChatEnabled || runtime.guestChatLimit <= 0) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: 'Please sign in or create a free account to use Voice features.',
+    });
+    return true;
+  }
+  const activeGuestLimit = runtime.guestChatLimit ?? GUEST_FREE_CHAT_LIMIT;
+  const used = getGuestChatCount(getGuestTrackingKeys(req));
+  const quota = evaluateGuestChatQuota(used, activeGuestLimit);
+  if (!quota.allowed) {
+    res.status(401).json({
+      code: 'GUEST_LIMIT_REACHED',
+      error: `Free guest limit reached (${activeGuestLimit} chats). Log in or sign up for free to continue using Voice.`,
+      ...quota,
+    });
+    return true;
+  }
+  return false;
+}
+
+workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const runtime = getRuntimeConfig();
+  if (!runtime.voiceChatEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Voice input is currently disabled by the administrator.' });
+    return;
+  }
+  if (enforceVoiceAuthOrGuestQuota(req, res)) return;
+
+  const parsed = voiceTranscribeSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid or empty audio payload.' });
+    return;
+  }
+
+  if (!isProviderActiveBySlug('google')) {
+    res.status(503).json({
+      error: 'Voice transcription is paused while the Google Gemini provider is disabled.',
+    });
+    return;
+  }
+
+  const normalizedMime = normalizeAudioMimeType(parsed.data.mimeType);
+
+  try {
+    const result = await transcribeAudioWithGemini({
+      audioBase64: parsed.data.audioBase64,
+      mimeType: normalizedMime,
+    });
+    const langInfo = detectLanguageMetadata(result.transcript);
+    res.json({
+      transcript: result.transcript,
+      detectedLanguage: langInfo.code,
+      languageLabel: langInfo.label,
+      locale: langInfo.locale,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to transcribe audio right now.',
+    });
+  }
+});
+
+// Natural Multilingual Voice Text-to-Speech (Gemini 3.8 Flash-Lite TTS)
+const voiceSpeakSchema = z.object({
+  text: z.string().min(1).max(3000),
+  voiceName: z.enum(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']).optional(),
+});
+
+workspaceRouter.post('/voice/speak', optionalAuth, voiceRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  const runtime = getRuntimeConfig();
+  if (!runtime.voiceChatEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Voice output is currently disabled by the administrator.' });
+    return;
+  }
+  if (enforceVoiceAuthOrGuestQuota(req, res)) return;
+
+  const parsed = voiceSpeakSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Text is required for speech synthesis.' });
+    return;
+  }
+
+  const cleanText = stripMarkdownForSpeech(parsed.data.text).slice(0, 1800);
+  if (!cleanText) {
+    res.status(400).json({ error: 'No speakable text provided.' });
+    return;
+  }
+
+  if (!isProviderActiveBySlug('google')) {
+    res.status(503).json({
+      error: 'Voice speech output is paused while the Google Gemini provider is disabled.',
+    });
+    return;
+  }
+
+  try {
+    const result = await synthesizeSpeechWithGemini({
+      text: cleanText,
+      voiceName: parsed.data.voiceName ?? 'Kore',
+    });
+    res.json({
+      audioBase64: result.audioBase64,
+      mimeType: result.mimeType,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to generate speech right now.',
+    });
+  }
+});
+
+// Document Text Extraction Endpoint (PDF, DOCX, UTF-8 text)
+const fileExtractSchema = z.object({
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(160),
+  dataBase64: z.string().min(4),
+});
+
+workspaceRouter.post('/files/extract', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  if (!getRuntimeConfig().fileUploadEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'File uploads are currently disabled by the administrator.' });
+    return;
+  }
+  const parsed = fileExtractSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid file upload payload.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  const userRow = db
+    .prepare('SELECT plan_id FROM users WHERE id = ?')
+    .get(userId) as { plan_id: string } | undefined;
+  const planRow = userRow
+    ? (db
+        .prepare('SELECT max_file_size_mb FROM subscription_plans WHERE id = ?')
+        .get(userRow.plan_id) as { max_file_size_mb: number } | undefined)
+    : undefined;
+  const maxFileSizeMb = Math.max(1, Number(planRow?.max_file_size_mb ?? 5));
+
+  const buffer = Buffer.from(parsed.data.dataBase64, 'base64');
+  if (buffer.byteLength === 0) {
+    res.status(400).json({ error: 'Uploaded file is empty.' });
+    return;
+  }
+
+  const check = validateAttachmentLimits(
+    [{ sizeBytes: buffer.byteLength, mimeType: parsed.data.mimeType }],
+    maxFileSizeMb
+  );
+  if (!check.valid) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+
+  try {
+    const extracted = await extractDocumentTextFromBuffer({
+      buffer,
+      fileName: parsed.data.fileName,
+      mimeType: parsed.data.mimeType,
+    });
+    res.json({
+      text: extracted.text,
+      pageCount: extracted.pageCount ?? null,
+      truncated: extracted.truncated,
+      detectedType: extracted.detectedType,
+      sizeBytes: buffer.byteLength,
+    });
+  } catch (err) {
+    res.status(422).json({
+      error: err instanceof Error ? err.message : 'Unable to extract readable text from this file.',
+    });
+  }
+});
+
+// Image Generation & Editing Endpoint
+const imageGenSchema = z.object({
+  prompt: z.string().min(3).max(4000),
+  modelId: z.string().min(1),
+  aspectRatio: z.enum(['1:1', '16:9', '4:3', '3:4', '9:16', '1:4', '1:8', '4:1', '8:1']).default('1:1'),
+  imageSize: z.enum(['1K', '2K', '4K']).optional(),
+  referenceImage: z
+    .object({
+      dataBase64: z.string().min(10),
+      mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    })
+    .optional(),
+  useGoogleSearch: z.boolean().optional(),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+});
+
+workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  if (!getRuntimeConfig().imageStudioEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Image Studio is currently disabled by the administrator.' });
+    return;
+  }
+
+  const parsed = imageGenSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid image prompt.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  refreshUserBillingCycleIfDue(userId);
+
+  const userRow = db
+    .prepare('SELECT id, credits_balance, plan_id FROM users WHERE id = ?')
+    .get(userId) as { id: string; credits_balance: number; plan_id: string } | undefined;
+  const planRow = userRow
+    ? (db
+        .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+        .get(userRow.plan_id) as Record<string, unknown> | undefined)
+    : undefined;
+  if (!userRow || !planRow) {
+    res.status(404).json({ error: 'Account or subscription plan not found.' });
+    return;
+  }
+  const plan = mapPlanRow(planRow);
+
+  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
+  if (!dailyQuota.allowed) {
+    res.status(429).json({
+      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
+    });
+    return;
+  }
+
+  const modelRow = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url, p.env_key_name, p.is_active as provider_active
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.id = ?`
+    )
+    .get(parsed.data.modelId) as Record<string, unknown> | undefined;
+
+  if (!modelRow) {
+    res.status(404).json({ error: 'Selected image model not found.' });
+    return;
+  }
+
+  const model = mapModelRow(modelRow, plan);
+  const availability = validateStudioModelAvailability(model, 'image');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
+    return;
+  }
+
+  const access = canAccessModel(plan, model);
+  if (!access.allowed) {
+    res.status(403).json({ error: access.reason });
+    return;
+  }
+
+  const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
+
+  // Reserve credits atomically BEFORE invoking the AI provider to prevent parallel-request bypass
+  const deduction = deductCreditsAtomic({
+    userId,
+    amount: costCredits,
+    description: `Image Generation (${model.displayName}, ${parsed.data.aspectRatio}${parsed.data.imageSize ? `, ${parsed.data.imageSize}` : ''})`,
+    idempotencyKey,
+  });
+  if (!deduction.ok) {
+    res.status(402).json({
+      error: `Insufficient credits. Image generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
+    });
+    return;
+  }
+
+  try {
+    const generated = await routeImageGeneration({
+      providerSlug: model.providerSlug,
+      baseUrl: String(modelRow.base_url || ''),
+      modelKey: model.modelKey,
+      prompt: parsed.data.prompt,
+      aspectRatio: parsed.data.aspectRatio,
+      imageSize: parsed.data.imageSize,
+      referenceImage: parsed.data.referenceImage,
+      useGoogleSearch: parsed.data.useGoogleSearch,
+    });
+
+    const latencyMs = Date.now() - startedAt;
+    const nowIso = new Date().toISOString();
+    const galleryId = 'img-' + crypto.randomUUID();
+    const mimeMatch = /^data:([^;]+);base64,/i.exec(generated.imageDataUrl);
+    const mimeType = mimeMatch?.[1] || 'image/png';
+
+    db.prepare(`
+      INSERT INTO media_gallery (
+        id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+        aspect_ratio, resolution, duration, interaction_id, mime_type,
+        media_data_url, credits_used, created_at
+      ) VALUES (?, ?, 'image', ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
+    `).run(
+      galleryId,
+      userId,
+      parsed.data.prompt,
+      generated.revisedPrompt ?? null,
+      model.id,
+      model.displayName,
+      parsed.data.aspectRatio,
+      parsed.data.imageSize ?? null,
+      mimeType,
+      generated.imageDataUrl,
+      costCredits,
+      nowIso
+    );
+    // Keep latest 40 images per user
+    db.prepare(`
+      DELETE FROM media_gallery
+      WHERE user_id = ? AND kind = 'image' AND id NOT IN (
+        SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40
+      )
+    `).run(userId, userId);
+
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      model.id,
+      model.providerSlug,
+      estimateTokenCount(parsed.data.prompt),
+      costCredits,
+      model.providerOutputCostPer1m,
+      latencyMs,
+      idempotencyKey,
+      nowIso
+    );
+
+    res.json({
+      id: galleryId,
+      createdAt: nowIso,
+      modelName: model.displayName,
+      imageDataUrl: generated.imageDataUrl,
+      revisedPrompt: generated.revisedPrompt,
+      creditsUsed: costCredits,
+      creditsBalance: deduction.balanceAfter,
+      latencyMs,
+    });
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : 'Image generation failed.';
+    adjustCreditsAtomic({
+      userId,
+      delta: costCredits,
+      type: 'refund',
+      description: `Refund: Image Generation (${model.displayName}) failed`,
+      idempotencyKey: `refund:${idempotencyKey}`,
+    });
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, 0, 0, ?, 'error', ?, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      model.id,
+      model.providerSlug,
+      estimateTokenCount(parsed.data.prompt),
+      latencyMs,
+      message.slice(0, 400),
+      idempotencyKey,
+      new Date().toISOString()
+    );
+    res.status(502).json({ error: message });
+  }
+});
+
+// AI Magic Video Prompt Enhancer (Gemini 4 Hydrogen)
+const videoEnhanceSchema = z.object({
+  prompt: z.string().min(2).max(1500),
+  style: z.string().max(80).optional(),
+  camera: z.string().max(80).optional(),
+  motionIntensity: z.enum(['subtle', 'normal', 'dynamic']).optional(),
+  aspectRatio: z.enum(['16:9', '9:16']).optional(),
+});
+
+workspaceRouter.post('/videos/enhance-prompt', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  if (!getRuntimeConfig().videoStudioEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Video Studio is currently disabled by the administrator.' });
+    return;
+  }
+  const parsed = videoEnhanceSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Write a short idea first before enhancing.' });
+    return;
+  }
+
+  try {
+    const result = isProviderActiveBySlug('google')
+      ? await enhanceVideoPromptWithGemini(parsed.data)
+      : await enhanceVideoPromptWithOpenRouter(parsed.data);
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to enhance video prompt right now.',
+    });
+  }
+});
+
+// Video Generation, Image-to-Video, Keyframe Interpolation, and Extension Endpoint (Gemini Omni Flash)
+const videoGenSchema = z.object({
+  prompt: z.string().min(3).max(4000),
+  modelId: z.string().min(1),
+  aspectRatio: z.enum(['16:9', '9:16']).default('16:9'),
+  duration: z.enum(['5s', '8s', '10s', '15s']).default('5s'),
+  resolution: z.enum(['360p', '720p', '1080p']).default('720p'),
+  referenceImage: z
+    .object({
+      dataBase64: z.string().min(10),
+      mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    })
+    .optional(),
+  endFrameImage: z
+    .object({
+      dataBase64: z.string().min(10),
+      mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    })
+    .optional(),
+  previousInteractionId: z.string().min(1).max(200).optional(),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+});
+
+workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, res) => {
+  if (enforceMaintenanceGate(req, res)) return;
+  if (!getRuntimeConfig().videoStudioEnabled && req.authUser?.role !== 'admin') {
+    res.status(403).json({ error: 'Video Studio is currently disabled by the administrator.' });
+    return;
+  }
+
+  const parsed = videoGenSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid video prompt.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  refreshUserBillingCycleIfDue(userId);
+
+  const userRow = db
+    .prepare('SELECT id, credits_balance, plan_id FROM users WHERE id = ?')
+    .get(userId) as { id: string; credits_balance: number; plan_id: string } | undefined;
+  const planRow = userRow
+    ? (db
+        .prepare('SELECT * FROM subscription_plans WHERE id = ?')
+        .get(userRow.plan_id) as Record<string, unknown> | undefined)
+    : undefined;
+  if (!userRow || !planRow) {
+    res.status(404).json({ error: 'Account or subscription plan not found.' });
+    return;
+  }
+  const plan = mapPlanRow(planRow);
+
+  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
+  if (!dailyQuota.allowed) {
+    res.status(429).json({
+      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
+    });
+    return;
+  }
+
+  const modelRow = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE m.id = ?`
+    )
+    .get(parsed.data.modelId) as Record<string, unknown> | undefined;
+
+  if (!modelRow) {
+    res.status(404).json({ error: 'Selected video model not found.' });
+    return;
+  }
+
+  const model = mapModelRow(modelRow, plan);
+  const availability = validateStudioModelAvailability(model, 'video');
+  if (!availability.valid) {
+    res.status(availability.status ?? 503).json({ error: availability.error });
+    return;
+  }
+
+  const access = canAccessModel(plan, model);
+  if (!access.allowed) {
+    res.status(403).json({ error: access.reason });
+    return;
+  }
+
+  const costCredits = Math.max(1, Math.ceil(model.creditCostBase));
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
+
+  // Reserve credits atomically BEFORE invoking video generation to prevent parallel-request bypass
+  const deduction = deductCreditsAtomic({
+    userId,
+    amount: costCredits,
+    description: `Video Generation (${model.displayName}, ${parsed.data.aspectRatio}, ${parsed.data.duration})`,
+    idempotencyKey,
+  });
+  if (!deduction.ok) {
+    res.status(402).json({
+      error: `Insufficient credits. Video generation requires ${costCredits} credits (${userRow.credits_balance} available).`,
+    });
+    return;
+  }
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  try {
+    const generated = await routeVideoGeneration({
+      providerSlug: model.providerSlug,
+      modelKey: model.modelKey,
+      prompt: parsed.data.prompt,
+      aspectRatio: parsed.data.aspectRatio,
+      duration: parsed.data.duration,
+      resolution: parsed.data.resolution,
+      referenceImage: parsed.data.referenceImage,
+      endFrameImage: parsed.data.endFrameImage,
+      previousInteractionId: parsed.data.previousInteractionId,
+      signal: abortController.signal,
+    });
+
+    if (abortController.signal.aborted || res.writableEnded) {
+      adjustCreditsAtomic({
+        userId,
+        delta: costCredits,
+        type: 'refund',
+        description: `Refund: Video Generation (${model.displayName}) canceled`,
+        idempotencyKey: `refund:${idempotencyKey}`,
+      });
+      return;
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    const nowIso = new Date().toISOString();
+    const galleryId = 'vid-' + crypto.randomUUID();
+
+    db.prepare(`
+      INSERT INTO media_gallery (
+        id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+        aspect_ratio, resolution, duration, interaction_id, mime_type,
+        media_data_url, credits_used, created_at
+      ) VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      galleryId,
+      userId,
+      parsed.data.prompt,
+      model.id,
+      model.displayName,
+      parsed.data.aspectRatio,
+      parsed.data.resolution,
+      generated.duration,
+      generated.interactionId || null,
+      generated.mimeType,
+      generated.videoDataUrl,
+      costCredits,
+      nowIso
+    );
+    // Keep latest 20 videos per user to preserve storage budget
+    db.prepare(`
+      DELETE FROM media_gallery
+      WHERE user_id = ? AND kind = 'video' AND id NOT IN (
+        SELECT id FROM media_gallery WHERE user_id = ? AND kind = 'video' ORDER BY created_at DESC LIMIT 20
+      )
+    `).run(userId, userId);
+
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      model.id,
+      model.providerSlug,
+      estimateTokenCount(parsed.data.prompt),
+      costCredits,
+      model.providerOutputCostPer1m,
+      latencyMs,
+      idempotencyKey,
+      nowIso
+    );
+
+    res.json({
+      id: galleryId,
+      createdAt: nowIso,
+      modelName: model.displayName,
+      duration: generated.duration,
+      videoDataUrl: generated.videoDataUrl,
+      mimeType: generated.mimeType,
+      interactionId: generated.interactionId,
+      creditsUsed: costCredits,
+      creditsBalance: deduction.balanceAfter,
+      latencyMs,
+    });
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : 'Video generation failed.';
+    adjustCreditsAtomic({
+      userId,
+      delta: costCredits,
+      type: 'refund',
+      description: `Refund: Video Generation (${model.displayName}) ${abortController.signal.aborted ? 'canceled' : 'failed'}`,
+      idempotencyKey: `refund:${idempotencyKey}`,
+    });
+    db.prepare(`
+      INSERT OR IGNORE INTO usage_logs (
+        id, user_id, conversation_id, model_id, provider_slug, mode,
+        input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+        status, error_message, idempotency_key, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, 0, 0, ?, ?, ?, ?, ?)
+    `).run(
+      'usg-' + crypto.randomUUID(),
+      userId,
+      model.id,
+      model.providerSlug,
+      estimateTokenCount(parsed.data.prompt),
+      latencyMs,
+      abortController.signal.aborted ? 'aborted' : 'error',
+      message.slice(0, 400),
+      idempotencyKey,
+      new Date().toISOString()
+    );
+    if (abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
+    res.status(502).json({ error: message });
+  }
+});
+
+// Persistent User Media Gallery (Metadata-first for videos so mobile/PWA never downloads 100MB+ JSON)
+workspaceRouter.get('/media/gallery', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const kindParam = req.query.kind === 'video' ? 'video' : req.query.kind === 'image' ? 'image' : null;
+
+  const rows = (
+    kindParam === 'video'
+      ? db
+          .prepare(
+            `SELECT id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+                    aspect_ratio, resolution, duration, interaction_id, mime_type,
+                    credits_used, created_at
+             FROM media_gallery
+             WHERE user_id = ? AND kind = 'video'
+             ORDER BY created_at DESC LIMIT 20`
+          )
+          .all(userId)
+      : kindParam === 'image'
+        ? db
+            .prepare(
+              `SELECT * FROM media_gallery WHERE user_id = ? AND kind = 'image' ORDER BY created_at DESC LIMIT 40`
+            )
+            .all(userId)
+        : db
+            .prepare(
+              `SELECT id, user_id, kind, prompt, revised_prompt, model_id, model_name,
+                      aspect_ratio, resolution, duration, interaction_id, mime_type,
+                      CASE WHEN kind = 'video' THEN '' ELSE media_data_url END AS media_data_url,
+                      credits_used, created_at
+               FROM media_gallery
+               WHERE user_id = ?
+               ORDER BY created_at DESC LIMIT 40`
+            )
+            .all(userId)
+  ) as Array<Record<string, unknown>>;
+
+  const items: MediaGalleryItem[] = rows.map((r) => {
+    const id = String(r.id);
+    const kind = r.kind === 'video' ? 'video' : 'image';
+    return {
+      id,
+      kind,
+      prompt: String(r.prompt),
+      revisedPrompt: r.revised_prompt ? String(r.revised_prompt) : null,
+      modelId: String(r.model_id),
+      modelName: String(r.model_name),
+      aspectRatio: String(r.aspect_ratio),
+      resolution: r.resolution ? String(r.resolution) : null,
+      duration: r.duration ? String(r.duration) : null,
+      interactionId: r.interaction_id ? String(r.interaction_id) : null,
+      mimeType: String(r.mime_type || (kind === 'video' ? 'video/mp4' : 'image/png')),
+      mediaDataUrl: kind === 'video' ? `/api/media/gallery/${encodeURIComponent(id)}/file` : String(r.media_data_url || ''),
+      creditsUsed: Number(r.credits_used || 0),
+      createdAt: String(r.created_at),
+    };
+  });
+
+  res.json({ items });
+});
+
+// Stream individual media binary with HTTP Range support for mobile HTML5 <video> scrubbing
+workspaceRouter.get('/media/gallery/:id/file', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 128) {
+    res.status(400).json({ error: 'Invalid media item ID.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT kind, mime_type, media_data_url FROM media_gallery WHERE id = ? AND user_id = ?')
+    .get(id, userId) as { kind: string; mime_type: string | null; media_data_url: string } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Media item not found.' });
+    return;
+  }
+
+  const parsed = parseBase64DataUrl(row.media_data_url);
+  if (!parsed) {
+    res.status(422).json({ error: 'Stored media payload is invalid.' });
+    return;
+  }
+
+  const mimeType = row.mime_type || parsed.mimeType || (row.kind === 'video' ? 'video/mp4' : 'image/png');
+  const totalSize = parsed.buffer.byteLength;
+  const range = parseByteRangeHeader(req.headers.range, totalSize);
+
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+
+  if (range.kind === 'invalid') {
+    res.setHeader('Content-Range', `bytes */${totalSize}`);
+    res.status(416).end();
+    return;
+  }
+
+  if (range.kind === 'partial') {
+    const chunk = parsed.buffer.subarray(range.start, range.end + 1);
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunk.byteLength));
+    res.end(chunk);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(totalSize));
+  res.end(parsed.buffer);
+});
+
+workspaceRouter.delete('/media/gallery/:id', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 128) {
+    res.status(400).json({ error: 'Invalid media item ID.' });
+    return;
+  }
+  const result = db
+    .prepare('DELETE FROM media_gallery WHERE id = ? AND user_id = ?')
+    .run(id, userId);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Media item not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Usage & Credit Ledger
+workspaceRouter.get('/usage', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  refreshUserBillingCycleIfDue(userId);
+  const user = loadUserProfile(userId);
+
+  const logs = db
+    .prepare(
+      `SELECT u.*, m.display_name as model_name
+       FROM usage_logs u
+       LEFT JOIN ai_models m ON m.id = u.model_id
+       WHERE u.user_id = ?
+       ORDER BY u.created_at DESC
+       LIMIT 60`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const transactions = db
+    .prepare(
+      `SELECT * FROM credit_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 60`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const totals = db
+    .prepare(
+      `SELECT COUNT(*) as total_requests,
+              COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens,
+              COALESCE(SUM(credits_used), 0) as total_credits_used
+       FROM usage_logs WHERE user_id = ?`
+    )
+    .get(userId) as { total_requests: number; total_tokens: number; total_credits_used: number };
+
+  res.json({
+    user,
+    totals: {
+      totalRequests: totals.total_requests,
+      totalTokens: totals.total_tokens,
+      totalCreditsUsed: totals.total_credits_used,
+    },
+    usageLogs: logs.map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      conversationId: r.conversation_id ? String(r.conversation_id) : null,
+      modelId: String(r.model_id),
+      modelName: String(r.model_name ?? r.model_id),
+      providerSlug: String(r.provider_slug),
+      mode: String(r.mode),
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      creditsUsed: Number(r.credits_used),
+      estimatedCostUsd: Number(r.estimated_cost_usd),
+      latencyMs: Number(r.latency_ms),
+      status: String(r.status),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: String(r.created_at),
+    })),
+    transactions: transactions.map((t) => ({
+      id: String(t.id),
+      userId: String(t.user_id),
+      amount: Number(t.amount),
+      balanceAfter: Number(t.balance_after),
+      type: String(t.type),
+      description: String(t.description),
+      createdAt: String(t.created_at),
+    })),
+  });
+});
+
+// Subscriptions, Billing History & Real Payment Gateway Checkout
+workspaceRouter.get('/billing', requireAuth, (req, res) => {
+  const userId = req.authUser!.id;
+  const user = loadUserProfile(userId);
+  const planRows = db
+    .prepare('SELECT * FROM subscription_plans WHERE is_active = 1 ORDER BY tier_level ASC')
+    .all() as Array<Record<string, unknown>>;
+  const paymentRows = db
+    .prepare(
+      `SELECT pay.*, pl.name as plan_name
+       FROM payments pay
+       LEFT JOIN subscription_plans pl ON pl.id = pay.plan_id
+       WHERE pay.user_id = ?
+       ORDER BY pay.created_at DESC
+       LIMIT 50`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const activeSub = db
+    .prepare(
+      `SELECT s.*, pl.name as plan_name
+       FROM subscriptions s
+       JOIN subscription_plans pl ON pl.id = s.plan_id
+       WHERE s.user_id = ?
+       ORDER BY s.created_at DESC
+       LIMIT 1`
+    )
+    .get(userId) as Record<string, unknown> | undefined;
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json({
+    user,
+    plans: planRows.map(mapPlanRow),
+    gateways: filterVisibleAutomatedGateways(
+      getPaymentGatewayStatuses(),
+      getAutomatedGatewayConfig()
+    ),
+    manualPayment: getManualPaymentConfig(),
+    promoCampaign: getPromoCampaignConfig(),
+    subscription: activeSub
+      ? {
+          id: String(activeSub.id),
+          userId: String(activeSub.user_id),
+          planId: String(activeSub.plan_id),
+          planName: String(activeSub.plan_name),
+          billingCycle: String(activeSub.billing_cycle),
+          status: String(activeSub.status),
+          gateway: String(activeSub.gateway),
+          externalSubId: activeSub.external_sub_id ? String(activeSub.external_sub_id) : null,
+          currentPeriodStart: String(activeSub.current_period_start),
+          currentPeriodEnd: String(activeSub.current_period_end),
+          createdAt: String(activeSub.created_at),
+        }
+      : null,
+    payments: paymentRows.map((p) => ({
+      id: String(p.id),
+      userId: String(p.user_id),
+      planId: String(p.plan_id),
+      planName: String(p.plan_name ?? p.plan_id),
+      billingCycle: String(p.billing_cycle),
+      amountUsd: Number(p.amount_usd),
+      currency: String(p.currency),
+      gateway: String(p.gateway),
+      gatewaySessionId: p.gateway_session_id ? String(p.gateway_session_id) : null,
+      status: String(p.status),
+      manualMeta: parseManualPaymentMetadata(p.metadata_json),
+      createdAt: String(p.created_at),
+    })),
+  });
+});
+
+const manualPaymentSubmitSchema = z.object({
+  planId: z.string().min(1).max(80),
+  billingCycle: z.enum(['monthly', 'yearly']),
+  method: z.enum(['bkash', 'nagad']),
+  senderNumber: z.string().min(1).max(30),
+  trxId: z.string().min(1).max(50),
+  note: z.string().max(200).optional(),
+});
+
+workspaceRouter.post(
+  '/payments/manual/submit',
+  requireAuth,
+  manualPaymentRateLimit,
+  (req, res) => {
+    if (enforceMaintenanceGate(req, res)) return;
+
+    const parsed = manualPaymentSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid manual payment submission.',
+      });
+      return;
+    }
+
+    const cfg = getManualPaymentConfig();
+    if (!cfg.enabled) {
+      res.status(503).json({
+        error: 'Manual bKash / Nagad payments are currently disabled by the administrator.',
+      });
+      return;
+    }
+
+    const { planId, billingCycle, method } = parsed.data;
+    const methodLabel = method === 'bkash' ? 'bKash' : 'Nagad';
+    if (!isManualMethodReady(cfg, method)) {
+      res.status(503).json({
+        error: `Manual ${methodLabel} receiver number is not configured yet. Please contact the administrator.`,
+      });
+      return;
+    }
+
+    const senderCheck = validateBdMobileNumber(parsed.data.senderNumber);
+    if (!senderCheck.valid || !senderCheck.normalized) {
+      res.status(400).json({ error: senderCheck.error });
+      return;
+    }
+
+    const trxCheck = validateTrxId(parsed.data.trxId);
+    if (!trxCheck.valid || !trxCheck.normalized) {
+      res.status(400).json({ error: trxCheck.error });
+      return;
+    }
+
+    const planRow = db
+      .prepare('SELECT * FROM subscription_plans WHERE id = ? AND is_active = 1')
+      .get(planId) as Record<string, unknown> | undefined;
+    if (!planRow) {
+      res.status(404).json({ error: 'Selected plan not found or inactive.' });
+      return;
+    }
+    const plan = mapPlanRow(planRow);
+    const pricing = calculatePlanEffectivePricing(plan, getPromoCampaignConfig());
+    const amountUsd =
+      billingCycle === 'yearly' ? pricing.yearlyEffectiveUsd : pricing.monthlyEffectiveUsd;
+    const originalAmountUsd =
+      billingCycle === 'yearly' ? pricing.yearlyOriginalUsd : pricing.monthlyOriginalUsd;
+    const discountPercent =
+      billingCycle === 'yearly' ? pricing.yearlyDiscountPercent : pricing.monthlyDiscountPercent;
+    if (amountUsd <= 0) {
+      res.status(400).json({ error: 'Free plans do not require manual payment.' });
+      return;
+    }
+
+    const userId = req.authUser!.id;
+    const pendingCount = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as c FROM payments WHERE user_id = ? AND gateway = 'manual' AND status = 'pending'"
+        )
+        .get(userId) as { c: number }
+    ).c;
+    if (pendingCount >= 3) {
+      res.status(429).json({
+        error:
+          'You already have 3 pending manual payment requests awaiting admin review. Please wait for verification before submitting another.',
+      });
+      return;
+    }
+
+    const sessionKey = buildManualGatewaySessionKey(method, trxCheck.normalized);
+    const duplicate = db
+      .prepare(
+        "SELECT id, status FROM payments WHERE gateway_session_id = ? AND status IN ('pending', 'verified') LIMIT 1"
+      )
+      .get(sessionKey) as { id: string; status: string } | undefined;
+    if (duplicate) {
+      res.status(409).json({
+        error: `Transaction ID ${trxCheck.normalized} has already been submitted (${duplicate.status}). Please double-check your ${methodLabel} TrxID.`,
+      });
+      return;
+    }
+
+    const receiverNumber = method === 'bkash' ? cfg.bkashNumber : cfg.nagadNumber;
+    const accountType = method === 'bkash' ? cfg.bkashAccountType : cfg.nagadAccountType;
+    const bdtAmount = calculateManualBdtAmount(amountUsd, cfg.bdtRate);
+    const cleanNote = parsed.data.note?.trim() ? parsed.data.note.trim().slice(0, 200) : undefined;
+
+    const paymentId = 'pay-' + crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const manualMeta = {
+      manualMethod: method,
+      senderNumber: senderCheck.normalized,
+      trxId: trxCheck.normalized,
+      bdtAmount,
+      bdtRate: cfg.bdtRate,
+      receiverNumber,
+      accountType,
+      ...(discountPercent > 0
+        ? {
+            originalAmountUsd,
+            discountPercent,
+            ...(pricing.campaignTitle ? { promoTitle: pricing.campaignTitle } : {}),
+          }
+        : {}),
+      ...(cleanNote ? { note: cleanNote } : {}),
+    };
+
+    db.prepare(`
+      INSERT INTO payments (
+        id, user_id, plan_id, billing_cycle, amount_usd, currency, gateway,
+        gateway_session_id, status, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'BDT', 'manual', ?, 'pending', ?, ?, ?)
+    `).run(
+      paymentId,
+      userId,
+      plan.id,
+      billingCycle,
+      amountUsd,
+      sessionKey,
+      JSON.stringify(manualMeta),
+      nowIso,
+      nowIso
+    );
+
+    res.status(201).json({
+      ok: true,
+      message: `${methodLabel} payment (TrxID: ${trxCheck.normalized}, ৳${bdtAmount.toLocaleString()}) submitted for admin verification. Your ${plan.name} plan will activate once approved.`,
+      payment: {
+        id: paymentId,
+        userId,
+        planId: plan.id,
+        planName: plan.name,
+        billingCycle,
+        amountUsd,
+        currency: 'BDT',
+        gateway: 'manual',
+        gatewaySessionId: sessionKey,
+        status: 'pending',
+        manualMeta,
+        createdAt: nowIso,
+      },
+    });
+  }
+);
+
+const checkoutSchema = z.object({
+  planId: z.string().min(1),
+  billingCycle: z.enum(['monthly', 'yearly']),
+  gateway: z.enum(['stripe', 'sslcommerz', 'bkash']),
+});
+
+workspaceRouter.post('/payments/checkout', requireAuth, async (req, res) => {
+  const parsed = checkoutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid checkout request.' });
+    return;
+  }
+
+  const planRow = db
+    .prepare('SELECT * FROM subscription_plans WHERE id = ? AND is_active = 1')
+    .get(parsed.data.planId) as Record<string, unknown> | undefined;
+  if (!planRow) {
+    res.status(404).json({ error: 'Selected plan not found or inactive.' });
+    return;
+  }
+  const plan = mapPlanRow(planRow);
+
+  // Downgrading to free plan ($0) does not require payment gateway
+  const checkoutPricing = calculatePlanEffectivePricing(plan, getPromoCampaignConfig());
+  const amountUsd =
+    parsed.data.billingCycle === 'yearly'
+      ? checkoutPricing.yearlyEffectiveUsd
+      : checkoutPricing.monthlyEffectiveUsd;
+  if (amountUsd <= 0) {
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      'UPDATE users SET plan_id = ?, billing_cycle = ?, updated_at = ? WHERE id = ?'
+    ).run(plan.id, parsed.data.billingCycle, nowIso, req.authUser!.id);
+    res.json({
+      status: 'switched_free',
+      message: `Switched to ${plan.name} plan.`,
+      user: loadUserProfile(req.authUser!.id),
+    });
+    return;
+  }
+
+  const automatedCfg = getAutomatedGatewayConfig();
+  if (!isAutomatedGatewayEnabled(automatedCfg, parsed.data.gateway)) {
+    res.status(403).json({
+      error: 'This payment gateway is currently disabled by the administrator.',
+    });
+    return;
+  }
+
+  const result = await initiateGatewayCheckout({
+    userId: req.authUser!.id,
+    userEmail: req.authUser!.email,
+    userName: req.authUser!.name,
+    planId: plan.id,
+    planName: plan.name,
+    amountUsd,
+    billingCycle: parsed.data.billingCycle,
+    gateway: parsed.data.gateway,
+  });
+
+  if (result.status === 'unconfigured_gateway') {
+    res.status(503).json(result);
+    return;
+  }
+  if (result.status === 'gateway_error') {
+    res.status(502).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+workspaceRouter.post('/subscriptions/cancel', requireAuth, (req, res) => {
+  const freePlan = db
+    .prepare("SELECT id FROM subscription_plans WHERE slug = 'free' LIMIT 1")
+    .get() as { id: string } | undefined;
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE user_id = ? AND status = 'active'"
+  ).run(nowIso, req.authUser!.id);
+  if (freePlan) {
+    db.prepare('UPDATE users SET plan_id = ?, updated_at = ? WHERE id = ?').run(
+      freePlan.id,
+      nowIso,
+      req.authUser!.id
+    );
+  }
+  res.json({ ok: true, user: loadUserProfile(req.authUser!.id) });
+});
+
+// Real Stripe Webhook Verification Endpoint (HMAC-SHA256 verified)
+workspaceRouter.post('/payments/webhook/stripe', (req, res) => {
+  const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
+  const sig = req.headers['stripe-signature'] as string | undefined;
+  if (!rawBody || !verifyStripeWebhookSignature(rawBody, sig, process.env.STRIPE_WEBHOOK_SECRET)) {
+    res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+    return;
+  }
+  try {
+    const event = JSON.parse(rawBody.toString('utf8')) as {
+      type?: string;
+      data?: { object?: { metadata?: { paymentId?: string } } };
+    };
+    if (event.type === 'checkout.session.completed') {
+      const paymentId = event.data?.object?.metadata?.paymentId;
+      if (paymentId) {
+        activateVerifiedSubscriptionPayment(paymentId);
+      }
+    }
+    res.json({ received: true });
+  } catch {
+    res.status(400).json({ error: 'Malformed webhook payload.' });
+  }
+});
+
+// Real SSLCommerz IPN + Browser Redirect Validation Endpoint
+workspaceRouter.post('/payments/webhook/sslcommerz', async (req, res) => {
+  const isBrowserRedirect = req.query.redirect === '1';
+  const valId = typeof req.body?.val_id === 'string' ? req.body.val_id.trim() : '';
+  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
+
+  const respondFailure = (statusCode: number, errorMsg: string) => {
+    if (isBrowserRedirect) {
+      const qs = new URLSearchParams({
+        checkout: 'failed',
+        gateway: 'sslcommerz',
+        ...(tranId ? { payment_id: tranId } : {}),
+      });
+      res.redirect(303, `/?${qs.toString()}`);
+      return;
+    }
+    res.status(statusCode).json({ verified: false, error: errorMsg });
+  };
+
+  if (!valId || !tranId || !process.env.SSLCOMMERZ_STORE_ID || !process.env.SSLCOMMERZ_STORE_PASSWD) {
+    respondFailure(400, 'Missing SSLCommerz validation parameters or credentials.');
+    return;
+  }
+
+  const paymentRow = db
+    .prepare(
+      `SELECT id, amount_usd, currency, metadata_json, status
+       FROM payments
+       WHERE id = ? AND gateway = 'sslcommerz'`
+    )
+    .get(tranId) as
+    | { id: string; amount_usd: number; currency: string; metadata_json: string | null; status: string }
+    | undefined;
+
+  if (!paymentRow) {
+    respondFailure(404, 'Payment record not found.');
+    return;
+  }
+
+  let expectedAmountBdt = Math.round(Number(paymentRow.amount_usd) * 120);
+  try {
+    const meta = JSON.parse(paymentRow.metadata_json || '{}') as { bdtAmount?: number };
+    if (typeof meta.bdtAmount === 'number' && meta.bdtAmount > 0) {
+      expectedAmountBdt = meta.bdtAmount;
+    }
+  } catch {
+    // Fallback to USD * 120 conversion
+  }
+
+  const isSandbox = process.env.SSLCOMMERZ_IS_SANDBOX !== 'false';
+  const baseUrl = isSandbox
+    ? 'https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php'
+    : 'https://securepay.sslcommerz.com/validator/api/validationserverAPI.php';
+  const url = `${baseUrl}?val_id=${encodeURIComponent(valId)}&store_id=${encodeURIComponent(
+    process.env.SSLCOMMERZ_STORE_ID
+  )}&store_passwd=${encodeURIComponent(process.env.SSLCOMMERZ_STORE_PASSWD)}&format=json`;
+
+  try {
+    const verifyResp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!verifyResp.ok) {
+      respondFailure(502, 'SSLCommerz validator returned an error.');
+      return;
+    }
+    const data = (await verifyResp.json()) as {
+      status?: string;
+      tran_id?: string;
+      amount?: string | number;
+      currency?: string;
+    };
+
+    const check = verifySslCommerzValidationPayload({
+      payload: data,
+      expectedTranId: tranId,
+      expectedAmountBdt,
+      expectedAmountUsd: Number(paymentRow.amount_usd),
+    });
+
+    if (!check.valid) {
+      respondFailure(400, check.reason || 'SSLCommerz verification failed.');
+      return;
+    }
+
+    activateVerifiedSubscriptionPayment(tranId);
+    if (isBrowserRedirect) {
+      const qs = new URLSearchParams({
+        checkout: 'success',
+        gateway: 'sslcommerz',
+        payment_id: tranId,
+      });
+      res.redirect(303, `/?${qs.toString()}`);
+      return;
+    }
+    res.json({ verified: true });
+  } catch {
+    respondFailure(502, 'Unable to reach SSLCommerz validator right now.');
+  }
+});
+
+// Real bKash Tokenized Checkout Callback Endpoint
+const handleBkashCallback = async (
+  req: import('express').Request,
+  res: import('express').Response
+) => {
+  const gatewayPaymentId = String(req.query.paymentID || req.body?.paymentID || '').trim();
+  const rawStatus = String(req.query.status || req.body?.status || '')
+    .trim()
+    .toLowerCase();
+
+  const redirectTo = (checkout: 'success' | 'canceled' | 'failed', paymentId?: string) => {
+    const qs = new URLSearchParams({
+      checkout,
+      gateway: 'bkash',
+      ...(paymentId ? { payment_id: paymentId } : {}),
+    });
+    res.redirect(303, `/?${qs.toString()}`);
+  };
+
+  if (rawStatus === 'cancel' || rawStatus === 'canceled') {
+    redirectTo('canceled');
+    return;
+  }
+
+  if (rawStatus !== 'success' || !gatewayPaymentId) {
+    redirectTo('failed');
+    return;
+  }
+
+  try {
+    const result = await executeAndVerifyBkashPayment(gatewayPaymentId);
+    if (!result.ok) {
+      redirectTo('failed', result.paymentId);
+      return;
+    }
+    redirectTo('success', result.paymentId);
+  } catch {
+    redirectTo('failed');
+  }
+};
+
+workspaceRouter.get('/payments/webhook/bkash', handleBkashCallback);
+workspaceRouter.post('/payments/webhook/bkash', handleBkashCallback);
+

@@ -1,0 +1,415 @@
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
+import { db } from './db';
+
+export interface AuthenticatedUserRow {
+  id: string;
+  email: string;
+  name: string;
+  role: 'user' | 'admin';
+  status: 'active' | 'suspended';
+  credits_balance: number;
+  plan_id: string;
+  billing_cycle: 'monthly' | 'yearly';
+  cycle_renews_at: string;
+  default_model_id: string;
+  created_at: string;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: AuthenticatedUserRow;
+      sessionTokenHash?: string;
+    }
+  }
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash.startsWith('scrypt:')) return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 3) return false;
+  const [, salt, expectedHex] = parts;
+  const actualBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+export function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export const ADMIN_SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours for admin sessions
+export const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for standard users
+
+export function revokeUserSessions(userId: string, keepTokenHash?: string): number {
+  if (keepTokenHash) {
+    return db
+      .prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?')
+      .run(userId, keepTokenHash).changes;
+  }
+  return db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId).changes;
+}
+
+export function createSession(
+  userId: string,
+  options?: { role?: 'user' | 'admin'; revokeExisting?: boolean }
+): { token: string; expiresAt: string; maxAgeSec: number } {
+  if (options?.revokeExisting) {
+    revokeUserSessions(userId);
+  }
+  const ttlMs = options?.role === 'admin' ? ADMIN_SESSION_TTL_MS : USER_SESSION_TTL_MS;
+  const token = generateSessionToken();
+  const tokenHash = hashSessionToken(token);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+  db.prepare(
+    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+  ).run(tokenHash, userId, expiresAt, now.toISOString());
+  return { token, expiresAt, maxAgeSec: Math.floor(ttlMs / 1000) };
+}
+
+export const SESSION_COOKIE_NAME = 'zelora_session';
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function normalizeHostForComparison(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return '';
+  return trimmed.replace(/:443$/, '').replace(/:80$/, '');
+}
+
+export function isSecureHttpRequest(params: {
+  secureFlag?: boolean;
+  forwardedProto?: string;
+  origin?: string;
+  referer?: string;
+  forwardedHost?: string;
+  appUrl?: string;
+}): boolean {
+  const forwardedProto = String(params.forwardedProto || '').toLowerCase();
+  const origin = String(params.origin || '').toLowerCase();
+  const referer = String(params.referer || '').toLowerCase();
+  const forwardedHost = String(params.forwardedHost || '').trim();
+  const appUrl = String(params.appUrl || '').toLowerCase();
+
+  return Boolean(
+    params.secureFlag ||
+      forwardedProto.includes('https') ||
+      origin.startsWith('https://') ||
+      referer.startsWith('https://') ||
+      (forwardedHost && appUrl.startsWith('https://'))
+  );
+}
+
+function isSecureRequest(req: Request): boolean {
+  return isSecureHttpRequest({
+    secureFlag: req.secure,
+    forwardedProto: String(req.headers['x-forwarded-proto'] || ''),
+    origin: String(req.headers.origin || ''),
+    referer: String(req.headers.referer || ''),
+    forwardedHost: String(req.headers['x-forwarded-host'] || ''),
+    appUrl: process.env.APP_URL,
+  });
+}
+
+export function isAllowedSameOrigin(params: {
+  origin?: string;
+  hostHeader?: string;
+  forwardedHost?: string;
+  appUrl?: string;
+}): boolean {
+  const origin = params.origin;
+  if (!origin) return true;
+
+  try {
+    const parsedOrigin = new URL(origin);
+    const originHost = normalizeHostForComparison(parsedOrigin.host);
+    const forwardedHost = normalizeHostForComparison(
+      String(params.forwardedHost || '').split(',')[0] || ''
+    );
+    const hostHeader = normalizeHostForComparison(String(params.hostHeader || ''));
+
+    let appUrlHost = '';
+    if (params.appUrl) {
+      try {
+        appUrlHost = normalizeHostForComparison(new URL(params.appUrl).host);
+      } catch {
+        appUrlHost = '';
+      }
+    }
+
+    const allowedHosts = new Set([forwardedHost, hostHeader, appUrlHost].filter(Boolean));
+    const isLocalOrigin =
+      originHost.startsWith('localhost:') ||
+      originHost === 'localhost' ||
+      originHost.startsWith('127.0.0.1:') ||
+      originHost === '127.0.0.1';
+
+    if (
+      allowedHosts.has(originHost) ||
+      (isLocalOrigin &&
+        (hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1')))
+    ) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function setSessionCookie(
+  req: Request,
+  res: Response,
+  token: string,
+  maxAgeSec = 604800
+): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(60, Math.floor(maxAgeSec))}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function verifySameOriginMutation(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const origin = req.headers.origin;
+  if (!origin) {
+    next();
+    return;
+  }
+
+  const allowed = isAllowedSameOrigin({
+    origin: String(origin),
+    hostHeader: String(req.headers.host || ''),
+    forwardedHost: String(req.headers['x-forwarded-host'] || ''),
+    appUrl: process.env.APP_URL,
+  });
+
+  if (allowed) {
+    next();
+    return;
+  }
+
+  res.status(403).json({ error: 'Cross-origin request blocked by security policy.' });
+}
+
+export function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice(7).trim();
+    if (token.length > 10) return token;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  return cookieToken && cookieToken.length > 10 ? cookieToken : null;
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ code: 'SESSION_INVALID', error: 'Authentication required. Please sign in.' });
+    return;
+  }
+
+  const tokenHash = hashSessionToken(token);
+  const row = db
+    .prepare(
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.credits_balance, u.plan_id,
+              u.billing_cycle, u.cycle_renews_at, u.default_model_id, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as (AuthenticatedUserRow & { expires_at: string }) | undefined;
+
+  if (!row) {
+    clearSessionCookie(req, res);
+    res.status(401).json({ code: 'SESSION_INVALID', error: 'Invalid or expired session. Please sign in again.' });
+    return;
+  }
+
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    clearSessionCookie(req, res);
+    res.status(401).json({ code: 'SESSION_INVALID', error: 'Session expired. Please sign in again.' });
+    return;
+  }
+
+  if (row.status === 'suspended') {
+    res.status(403).json({ error: 'Your account has been suspended. Contact support for assistance.' });
+    return;
+  }
+
+  req.authUser = row;
+  req.sessionTokenHash = tokenHash;
+  next();
+}
+
+export function optionalAuth(req: Request, _res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    next();
+    return;
+  }
+
+  const tokenHash = hashSessionToken(token);
+  const row = db
+    .prepare(
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.credits_balance, u.plan_id,
+              u.billing_cycle, u.cycle_renews_at, u.default_model_id, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as (AuthenticatedUserRow & { expires_at: string }) | undefined;
+
+  if (row && Date.parse(row.expires_at) > Date.now() && row.status !== 'suspended') {
+    req.authUser = row;
+    req.sessionTokenHash = tokenHash;
+  }
+  next();
+}
+
+export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (!req.authUser || req.authUser.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  });
+}
+
+// In-memory sliding window rate limiter with automatic stale bucket pruning
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const MAX_RATE_BUCKETS = 5000;
+
+function pruneExpiredRateBuckets(now: number): void {
+  if (rateBuckets.size < MAX_RATE_BUCKETS) return;
+  for (const [k, v] of rateBuckets.entries()) {
+    if (now > v.resetAt) {
+      rateBuckets.delete(k);
+    }
+  }
+}
+
+export function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+}) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const userKey = req.authUser?.id || ip;
+    const key = `${options.keyPrefix}:${userKey}`;
+    const now = Date.now();
+    pruneExpiredRateBuckets(now);
+    const bucket = rateBuckets.get(key);
+
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      next();
+      return;
+    }
+
+    if (bucket.count >= options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSec}s before trying again.`,
+      });
+      return;
+    }
+
+    bucket.count += 1;
+    next();
+  };
+}
+
+export function verifyStripeWebhookSignature(
+  rawBody: Buffer | string,
+  signatureHeader: string | undefined,
+  webhookSecret: string | undefined
+): boolean {
+  if (!signatureHeader || !webhookSecret) return false;
+  const parts = Object.fromEntries(
+    signatureHeader.split(',').map((kv) => {
+      const idx = kv.indexOf('=');
+      return idx === -1 ? [kv, ''] : [kv.slice(0, idx), kv.slice(idx + 1)];
+    })
+  );
+  const timestamp = parts.t;
+  const v1 = parts.v1;
+  if (!timestamp || !v1) return false;
+  const ageSec = Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp));
+  if (Number.isNaN(ageSec) || ageSec > 300) return false;
+
+  const payload = `${timestamp}.${typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8')}`;
+  const expected = crypto.createHmac('sha256', webhookSecret).update(payload).digest('hex');
+  const expectedBuf = Buffer.from(expected, 'hex');
+  const providedBuf = Buffer.from(v1, 'hex');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}

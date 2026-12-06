@@ -1,0 +1,313 @@
+export type UserRole = 'user' | 'admin';
+export type UserStatus = 'active' | 'suspended';
+export type WorkspaceMode = 'chat' | 'writing' | 'coding' | 'file';
+export type BillingCycle = 'monthly' | 'yearly';
+export type PaymentGateway = 'stripe' | 'sslcommerz' | 'bkash' | 'manual';
+export type ManualPaymentMethod = 'bkash' | 'nagad';
+export type ManualAccountType = 'personal' | 'merchant' | 'agent';
+export type ModelCapability = 'chat' | 'writing' | 'coding' | 'vision' | 'image' | 'video' | 'reasoning';
+export type ImageAspectRatio = '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1';
+export type ImageResolution = '1K' | '2K' | '4K';
+export type ProviderSlug = 'google' | 'openrouter' | 'openai' | 'anthropic' | 'deepseek';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  status: UserStatus;
+  creditsBalance: number;
+  planId: string;
+  planName: string;
+  planSlug: string;
+  planMonthlyCredits: number;
+  billingCycle: BillingCycle;
+  cycleRenewsAt: string;
+  defaultModelId: string;
+  createdAt: string;
+  adminPortalPath?: string;
+}
+
+export interface AttachmentPayload {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'text';
+  dataBase64?: string;
+  textContent?: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  userId: string;
+  name: string;
+  conversationCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Conversation {
+  id: string;
+  userId: string;
+  title: string;
+  mode: WorkspaceMode;
+  modelId: string;
+  isSaved: boolean;
+  isPinned: boolean;
+  projectId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  messageCount?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  modelId: string | null;
+  attachments: AttachmentPayload[];
+  inputTokens: number;
+  outputTokens: number;
+  creditsCharged: number;
+  createdAt: string;
+}
+
+export interface AIProviderRecord {
+  id: string;
+  slug: ProviderSlug;
+  name: string;
+  baseUrl: string;
+  envKeyName: string;
+  isConfigured: boolean;
+  isActive: boolean;
+  timeoutMs: number;
+  maxRetries: number;
+  rateLimitRpm: number;
+  updatedAt: string;
+}
+
+export interface AIModelRecord {
+  id: string;
+  providerId: string;
+  providerSlug: ProviderSlug;
+  providerName: string;
+  providerConfigured: boolean;
+  providerActive: boolean;
+  modelKey: string;
+  displayName: string;
+  description: string;
+  capabilities: ModelCapability[];
+  creditCostBase: number;
+  creditCostPer1kTokens: number;
+  providerInputCostPer1m: number;
+  providerOutputCostPer1m: number;
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  minPlanTier: number;
+  isActive: boolean;
+  accessibleOnCurrentPlan?: boolean;
+}
+
+export interface SubscriptionPlanRecord {
+  id: string;
+  slug: string;
+  name: string;
+  targetAudience: string;
+  monthlyPriceUsd: number;
+  yearlyPriceUsd: number;
+  monthlyCredits: number;
+  allowedModelIds: string[];
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  maxFileSizeMb: number;
+  dailyRequestLimit: number;
+  features: string[];
+  tierLevel: number;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  userName?: string;
+  planId: string;
+  planName?: string;
+  billingCycle: BillingCycle;
+  status: 'active' | 'canceled' | 'expired' | 'past_due';
+  gateway: PaymentGateway;
+  externalSubId: string | null;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  createdAt: string;
+}
+
+export interface UsageLogRecord {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  conversationId: string | null;
+  modelId: string;
+  modelName?: string;
+  providerSlug: string;
+  mode: string;
+  inputTokens: number;
+  outputTokens: number;
+  creditsUsed: number;
+  estimatedCostUsd: number;
+  latencyMs: number;
+  status: 'success' | 'error' | 'aborted';
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface CreditTransactionRecord {
+  id: string;
+  userId: string;
+  amount: number;
+  balanceAfter: number;
+  type: 'usage' | 'cycle_reset' | 'admin_adjustment' | 'plan_upgrade' | 'refund';
+  description: string;
+  createdAt: string;
+}
+
+export interface ManualPaymentConfig {
+  enabled: boolean;
+  bkashEnabled: boolean;
+  bkashNumber: string;
+  bkashAccountType: ManualAccountType;
+  nagadEnabled: boolean;
+  nagadNumber: string;
+  nagadAccountType: ManualAccountType;
+  bdtRate: number;
+  instructions: string;
+}
+
+export interface ManualPaymentMeta {
+  manualMethod: ManualPaymentMethod;
+  senderNumber: string;
+  trxId: string;
+  bdtAmount: number;
+  bdtRate: number;
+  receiverNumber: string;
+  accountType: ManualAccountType;
+  note?: string;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  originalAmountUsd?: number;
+  discountPercent?: number;
+  promoTitle?: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  planId: string;
+  planName?: string;
+  billingCycle: BillingCycle;
+  amountUsd: number;
+  currency: string;
+  gateway: PaymentGateway;
+  gatewaySessionId: string | null;
+  status: 'pending' | 'verified' | 'failed' | 'refunded' | 'unconfigured_gateway';
+  manualMeta?: ManualPaymentMeta | null;
+  createdAt: string;
+}
+
+export interface PromoCampaignConfig {
+  enabled: boolean;
+  title: string;
+  badgeText: string;
+  discountPercent: number;
+  appliesToCycle: 'both' | 'monthly' | 'yearly';
+  targetPlanIds: string[];
+  endsAt: string | null;
+}
+
+export interface RuntimeConfigMap {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  announcementEnabled: boolean;
+  announcementText: string;
+  guestChatEnabled: boolean;
+  guestChatLimit: number;
+  voiceChatEnabled: boolean;
+  imageStudioEnabled: boolean;
+  videoStudioEnabled: boolean;
+  fileUploadEnabled: boolean;
+  defaultNewUserModelId: string;
+  providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+  promoCampaign?: PromoCampaignConfig;
+}
+
+export interface SystemSettingsMap extends RuntimeConfigMap {
+  siteName: string;
+  tagline: string;
+  supportEmail: string;
+  allowRegistration: boolean;
+  defaultFreeCredits: number;
+  globalSystemPrompt: string;
+  adminGoogleOnly?: boolean;
+  adminPortalPath?: string;
+  manualPayment?: ManualPaymentConfig;
+}
+
+export interface AdminSecurityEventRecord {
+  id: string;
+  eventType: string;
+  emailMasked: string;
+  ipAddress: string;
+  success: boolean;
+  details: string;
+  createdAt: string;
+}
+
+export interface AdminActivityLogRecord {
+  id: string;
+  adminUserId: string;
+  adminEmail?: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AutomatedGatewayConfig {
+  stripe: boolean;
+  sslcommerz: boolean;
+  bkash: boolean;
+}
+
+export interface GatewayStatusInfo {
+  gateway: 'stripe' | 'sslcommerz' | 'bkash';
+  label: string;
+  region: string;
+  currencies: string[];
+  configured: boolean;
+  enabled?: boolean;
+  requiredEnvVars: string[];
+}
+
+export interface MediaGalleryItem {
+  id: string;
+  kind: 'image' | 'video';
+  prompt: string;
+  revisedPrompt?: string | null;
+  modelId: string;
+  modelName: string;
+  aspectRatio: string;
+  resolution?: string | null;
+  duration?: string | null;
+  interactionId?: string | null;
+  mimeType: string;
+  mediaDataUrl: string;
+  creditsUsed: number;
+  createdAt: string;
+}
+

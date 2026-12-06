@@ -1,0 +1,2201 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  composerActionVariants,
+  pageRouteVariants,
+  popoverVariants,
+  staggerContainerVariants,
+  staggerItemVariants,
+} from '../lib/motionConfig';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  AudioLines,
+  Bookmark,
+  Clapperboard,
+  Code2,
+  FileText,
+  Image as ImageIcon,
+  Mic,
+  PanelLeft,
+  Paperclip,
+  PenTool,
+  Pencil,
+  Plus,
+  Sparkles,
+  Square,
+  SquarePen,
+  X,
+} from 'lucide-react';
+import { isChatCapableModel } from '../../shared/billingLogic';
+import type {
+  AIModelRecord,
+  AttachmentPayload,
+  ChatMessage,
+  Conversation,
+  UserProfile,
+  WorkspaceMode,
+} from '../../shared/types';
+import { api, streamChatRequest, streamGuestChatRequest } from '../lib/api';
+import {
+  computeAutoScrollStateAfterScroll,
+  computeScrollTopOnContainerResize,
+  isNearBottomScroll,
+  shouldAutoScrollOnStreamUpdate,
+  shouldSmoothAnimateResize,
+} from '../lib/viewportUtils';
+import {
+  AI_PROVIDER_FAMILIES,
+  classifyModelProviderFamily,
+  DEFAULT_PROVIDER_FAMILY,
+  filterModelsByProviderFamily,
+  getProviderFamilyMeta,
+  getVisibleProviderFamilies,
+  resolveDefaultModelForFamily,
+  type AIProviderFamilyId,
+  type ProviderFamilyVisibilityMap,
+} from '../lib/providerFamilyUtils';
+import { ChatMessageRow } from './ChatMessageRow';
+import { CustomSelectDropdown } from './CustomSelectDropdown';
+import { InlineDictationBar } from './InlineDictationBar';
+import { MarkdownRenderer } from './MarkdownRenderer';
+import { ModelSelectorDropdown } from './ModelSelectorDropdown';
+import { ProviderBrandLogo } from './ProviderBrandLogo';
+import { ProviderSelectorDropdown } from './ProviderSelectorDropdown';
+import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
+import { VoiceChatOverlay } from './VoiceChatOverlay';
+
+export interface GuestQuotaState {
+  used: number;
+  remaining: number;
+  limit: number;
+  allowed: boolean;
+}
+
+interface ChatInterfaceProps {
+  user: UserProfile | null;
+  siteName: string;
+  mode: WorkspaceMode;
+  models: AIModelRecord[];
+  selectedModelId: string;
+  onSelectModel: (modelId: string) => void;
+  conversation: Conversation | null;
+  messages: ChatMessage[];
+  onMessagesChange: (updater: (prev: ChatMessage[]) => ChatMessage[]) => void;
+  onConversationSynced: (conversationId: string, newCreditsBalance?: number) => void;
+  onToggleSaveConversation: (conversation: Conversation) => void;
+  onOpenUpgrade: () => void;
+  onNewChat?: () => void;
+  isPremiumUser?: boolean;
+  guestQuota: GuestQuotaState;
+  onGuestQuotaChange: (quota: GuestQuotaState) => void;
+  onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
+  sidebarOpen: boolean;
+  onOpenSidebar: () => void;
+  onOpenMobileMenu: () => void;
+  activeProjectId?: string | null;
+  activeProjectName?: string | null;
+  onNavigateSection?: (
+    target: 'chat' | 'writing' | 'coding' | 'file' | 'images' | 'videos'
+  ) => void;
+  voiceChatEnabled?: boolean;
+  fileUploadEnabled?: boolean;
+  imageStudioEnabled?: boolean;
+  videoStudioEnabled?: boolean;
+  guestChatEnabled?: boolean;
+  providerFamilyVisibility?: ProviderFamilyVisibilityMap;
+  initialDraft?: string | null;
+  onInitialDraftConsumed?: () => void;
+}
+
+const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: string }> = {
+  chat: {
+    heading: 'What can I help with?',
+    placeholder: 'Ask SostaAI',
+  },
+  writing: {
+    heading: 'What would you like to write?',
+    placeholder: 'Write or refine...',
+  },
+  coding: {
+    heading: 'What are we building today?',
+    placeholder: 'Ask or debug code...',
+  },
+  file: {
+    heading: 'Upload a file to analyze',
+    placeholder: 'Ask about your file...',
+  },
+};
+
+const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: string }>> = {
+  chat: [
+    { label: 'Summarize a topic', prompt: 'Explain how modern AI models work in 5 simple bullet points.' },
+    { label: 'Draft an email', prompt: 'Write a concise, polite follow-up email to a client after a product demo.' },
+    { label: 'Brainstorm ideas', prompt: 'Give me 5 practical SaaS startup ideas for small businesses in 2026.' },
+    { label: 'Plan my week', prompt: 'Create a focused weekly productivity schedule for a solo developer.' },
+  ],
+  writing: [
+    { label: 'Product launch post', prompt: 'Write an engaging LinkedIn announcement for launching a new AI workspace.' },
+    { label: 'Polish my draft', prompt: 'Rewrite the following paragraph to be clearer, sharper, and more persuasive:' },
+    { label: 'Executive memo', prompt: 'Draft a 1-page executive summary proposing a migration to cloud infrastructure.' },
+  ],
+  coding: [
+    { label: 'Debug an error', prompt: 'Help me find and fix the root cause of this bug:' },
+    { label: 'Build a React hook', prompt: 'Write a reusable TypeScript React hook for debounced search with abort support.' },
+    { label: 'Optimize SQL query', prompt: 'Review and optimize this SQL query with proper indexing recommendations:' },
+  ],
+  file: [
+    { label: 'Key takeaways', prompt: 'Summarize the key takeaways and action items from the attached document.' },
+    { label: 'Extract structured data', prompt: 'Extract all dates, amounts, and key terms from this file into a clean table.' },
+    { label: 'Find risks & gaps', prompt: 'Review this document and highlight any ambiguities, risks, or missing details.' },
+  ],
+};
+
+export function ChatInterface({
+  user,
+  siteName,
+  mode,
+  models,
+  selectedModelId,
+  onSelectModel,
+  conversation,
+  messages,
+  onMessagesChange,
+  onConversationSynced,
+  onToggleSaveConversation,
+  onOpenUpgrade,
+  onNewChat,
+  isPremiumUser = false,
+  guestQuota,
+  onGuestQuotaChange,
+  onOpenAuth,
+  sidebarOpen,
+  onOpenSidebar,
+  onOpenMobileMenu,
+  activeProjectId = null,
+  activeProjectName = null,
+  onNavigateSection,
+  voiceChatEnabled = true,
+  fileUploadEnabled = true,
+  imageStudioEnabled = true,
+  videoStudioEnabled = true,
+  guestChatEnabled = true,
+  providerFamilyVisibility,
+  initialDraft = null,
+  onInitialDraftConsumed,
+}: ChatInterfaceProps) {
+  const isGuest = !user;
+  const chatModels = models.filter((m) => isChatCapableModel(m));
+  const activeModel =
+    chatModels.find((m) => m.id === selectedModelId) ||
+    chatModels.find((m) => m.id === 'mdl-or-free-router') ||
+    chatModels[0] ||
+    null;
+
+  const [selectedProviderFamily, setSelectedProviderFamily] = useState<AIProviderFamilyId>(
+    DEFAULT_PROVIDER_FAMILY
+  );
+  const lastSyncedModelIdRef = useRef<string | null>(null);
+
+  const visibleProviderFamilies =
+    chatModels.length === 0
+      ? AI_PROVIDER_FAMILIES
+      : getVisibleProviderFamilies(chatModels, providerFamilyVisibility);
+  const firstVisibleFamilyId = visibleProviderFamilies[0]?.id || null;
+  const isSelectedFamilyVisible = visibleProviderFamilies.some(
+    (f) => f.id === selectedProviderFamily
+  );
+
+  const activeModelId = activeModel?.id || null;
+  useEffect(() => {
+    if (!activeModel || !activeModelId) return;
+    if (lastSyncedModelIdRef.current === activeModelId) return;
+    lastSyncedModelIdRef.current = activeModelId;
+    const detectedFamily = classifyModelProviderFamily(activeModel);
+    if (detectedFamily) {
+      setSelectedProviderFamily((prev) => (prev === detectedFamily ? prev : detectedFamily));
+    }
+  }, [activeModelId]);
+
+  useEffect(() => {
+    if (chatModels.length === 0 || !firstVisibleFamilyId || isSelectedFamilyVisible) return;
+    setSelectedProviderFamily(firstVisibleFamilyId);
+    const fallbackModel = resolveDefaultModelForFamily(chatModels, firstVisibleFamilyId);
+    if (fallbackModel && fallbackModel.id !== activeModelId) {
+      lastSyncedModelIdRef.current = fallbackModel.id;
+      onSelectModel(fallbackModel.id);
+    }
+  }, [chatModels.length, firstVisibleFamilyId, isSelectedFamilyVisible, activeModelId, onSelectModel]);
+
+  const familyModels = filterModelsByProviderFamily(chatModels, selectedProviderFamily);
+  const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily);
+  const modelCountsByFamily: Record<AIProviderFamilyId, number> = {
+    free: filterModelsByProviderFamily(chatModels, 'free').length,
+    chatgpt: filterModelsByProviderFamily(chatModels, 'chatgpt').length,
+    gemini: filterModelsByProviderFamily(chatModels, 'gemini').length,
+    claude: filterModelsByProviderFamily(chatModels, 'claude').length,
+  };
+
+  const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<AttachmentPayload[]>([]);
+  const [extractingFiles, setExtractingFiles] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
+  const [thinkingContext, setThinkingContext] = useState<{
+    prompt: string;
+    hasAttachments: boolean;
+    isRegenerating: boolean;
+  }>({ prompt: '', hasAttachments: false, isRegenerating: false });
+  const [error, setError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+
+  // ChatGPT-style multi-option attach popover & Voice Chat states
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [isDictating, setIsDictating] = useState(false);
+  const [voiceChatOpen, setVoiceChatOpen] = useState(false);
+  const [latestVoiceReply, setLatestVoiceReply] = useState<{ id: number; text: string } | null>(
+    null
+  );
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  // Mode-specific controls
+  const [writingTone, setWritingTone] = useState('Executive & Clear');
+  const [writingFormat, setWritingFormat] = useState('Article / Memo');
+  const [writingAudience, setWritingAudience] = useState('General Readers');
+  const [codingLanguage, setCodingLanguage] = useState('TypeScript');
+  const [codingTask, setCodingTask] = useState('Build & Architect');
+
+  const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const voiceChatOpenRef = useRef(false);
+  const voiceReplyCounterRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const lastKnownScrollTopRef = useRef(0);
+  const scrollAnimRafRef = useRef<number | null>(null);
+  const programmaticResetRafRef = useRef<number | null>(null);
+  const prevMsgCountRef = useRef(messages.length);
+  const streamPendingTextRef = useRef<string | null>(null);
+  const streamRafRef = useRef<number | null>(null);
+
+  const cancelStreamTextFlush = useCallback(() => {
+    if (streamRafRef.current !== null) {
+      cancelAnimationFrame(streamRafRef.current);
+      streamRafRef.current = null;
+    }
+    streamPendingTextRef.current = null;
+  }, []);
+
+  const scheduleStreamTextFlush = useCallback((nextText: string) => {
+    streamPendingTextRef.current = nextText;
+    if (streamRafRef.current !== null) return;
+    streamRafRef.current = requestAnimationFrame(() => {
+      streamRafRef.current = null;
+      if (streamPendingTextRef.current !== null) {
+        setStreamingText(streamPendingTextRef.current);
+      }
+    });
+  }, []);
+
+  useEffect(() => () => cancelStreamTextFlush(), [cancelStreamTextFlush]);
+
+  // Apply shared text/URL received via Android TWA Web Share Target
+  useEffect(() => {
+    if (!initialDraft) return;
+    setInput((prev) => (prev.trim() ? `${prev}\n\n${initialDraft}` : initialDraft));
+    onInitialDraftConsumed?.();
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [initialDraft, onInitialDraftConsumed]);
+
+  const cancelActiveScrollAnimation = useCallback(() => {
+    if (scrollAnimRafRef.current !== null) {
+      cancelAnimationFrame(scrollAnimRafRef.current);
+      scrollAnimRafRef.current = null;
+    }
+    if (programmaticResetRafRef.current !== null) {
+      cancelAnimationFrame(programmaticResetRafRef.current);
+      programmaticResetRafRef.current = null;
+    }
+    isProgrammaticScrollRef.current = false;
+  }, []);
+
+  const scrollToBottom = useCallback(
+    (behavior: 'auto' | 'smooth' = 'auto') => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+
+      isNearBottomRef.current = true;
+      setShowScrollToBottom(false);
+
+      const getMaxScrollTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+      cancelActiveScrollAnimation();
+
+      if (behavior === 'auto' || prefersReducedMotion) {
+        isProgrammaticScrollRef.current = true;
+        const target = getMaxScrollTop();
+        el.scrollTop = target;
+        lastKnownScrollTopRef.current = el.scrollTop;
+        programmaticResetRafRef.current = requestAnimationFrame(() => {
+          programmaticResetRafRef.current = null;
+          if (scrollContainerRef.current && isNearBottomRef.current) {
+            const settledTarget = Math.max(
+              0,
+              scrollContainerRef.current.scrollHeight - scrollContainerRef.current.clientHeight
+            );
+            if (Math.abs(settledTarget - scrollContainerRef.current.scrollTop) > 1) {
+              scrollContainerRef.current.scrollTop = settledTarget;
+              lastKnownScrollTopRef.current = scrollContainerRef.current.scrollTop;
+            }
+          }
+          isProgrammaticScrollRef.current = false;
+        });
+        return;
+      }
+
+      const startScrollTop = el.scrollTop;
+      const initialTarget = getMaxScrollTop();
+      if (Math.abs(initialTarget - startScrollTop) < 4) {
+        isProgrammaticScrollRef.current = true;
+        el.scrollTop = initialTarget;
+        lastKnownScrollTopRef.current = el.scrollTop;
+        programmaticResetRafRef.current = requestAnimationFrame(() => {
+          programmaticResetRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+        });
+        return;
+      }
+
+      isProgrammaticScrollRef.current = true;
+      const startTime = performance.now();
+      const durationMs = 220;
+
+      const step = (now: number) => {
+        const container = scrollContainerRef.current;
+        if (!container) {
+          scrollAnimRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+          return;
+        }
+        const liveTarget = Math.max(0, container.scrollHeight - container.clientHeight);
+        const progress = Math.min(1, (now - startTime) / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        container.scrollTop = startScrollTop + (liveTarget - startScrollTop) * eased;
+        lastKnownScrollTopRef.current = container.scrollTop;
+
+        if (progress < 1) {
+          scrollAnimRafRef.current = requestAnimationFrame(step);
+        } else {
+          scrollAnimRafRef.current = null;
+          container.scrollTop = liveTarget;
+          lastKnownScrollTopRef.current = container.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+          });
+        }
+      };
+
+      scrollAnimRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelActiveScrollAnimation]
+  );
+
+  // Always open a newly selected conversation cleanly at its latest message
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    requestAnimationFrame(() => {
+      scrollToBottom('auto');
+    });
+  }, [conversation?.id, scrollToBottom]);
+
+  useEffect(() => {
+    const prevCount = prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
+    const lastMsg = messages[messages.length - 1];
+    const isNewUserMessage = messages.length > prevCount && lastMsg?.role === 'user';
+
+    if (
+      shouldAutoScrollOnStreamUpdate({
+        wasNearBottom: isNearBottomRef.current,
+        isNewUserMessage,
+      })
+    ) {
+      if (isNewUserMessage) {
+        scrollToBottom('smooth');
+      } else {
+        scrollToBottom('auto');
+      }
+    }
+  }, [messages.length, streamingText, isStreaming, messages, scrollToBottom]);
+
+  // Keep latest chat messages cleanly anchored above the mobile keyboard when viewport
+  // shrinks AND smoothly aligned above the composer when content grows or keyboard dismisses.
+  const hasMessagesView = messages.length > 0 || isStreaming;
+  useEffect(() => {
+    if (!hasMessagesView) {
+      setShowScrollToBottom(false);
+      isNearBottomRef.current = true;
+      lastKnownScrollTopRef.current = 0;
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    let prevClientHeight = el.clientHeight;
+    lastKnownScrollTopRef.current = el.scrollTop;
+    isNearBottomRef.current = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 80);
+    let resizeRafId: number | null = null;
+
+    const updateScrollButtonState = () => {
+      if (isProgrammaticScrollRef.current || isNearBottomRef.current) {
+        setShowScrollToBottom(false);
+        return;
+      }
+      const hasOverflow = el.scrollHeight - el.clientHeight > 64;
+      const nearBottom = isNearBottomScroll(el.scrollTop, el.clientHeight, el.scrollHeight, 80);
+      setShowScrollToBottom(hasOverflow && !nearBottom);
+    };
+
+    const animateResizeScrollTo = (targetScrollTop: number, durationMs = 230) => {
+      cancelActiveScrollAnimation();
+      const startScrollTop = el.scrollTop;
+      const distance = targetScrollTop - startScrollTop;
+      if (Math.abs(distance) < 2) {
+        el.scrollTop = targetScrollTop;
+        lastKnownScrollTopRef.current = el.scrollTop;
+        updateScrollButtonState();
+        return;
+      }
+
+      isProgrammaticScrollRef.current = true;
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(1, elapsed / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const liveTarget = isNearBottomRef.current
+          ? Math.max(0, el.scrollHeight - el.clientHeight)
+          : targetScrollTop;
+        el.scrollTop = startScrollTop + (liveTarget - startScrollTop) * eased;
+        lastKnownScrollTopRef.current = el.scrollTop;
+
+        if (progress < 1) {
+          scrollAnimRafRef.current = requestAnimationFrame(step);
+        } else {
+          scrollAnimRafRef.current = null;
+          el.scrollTop = liveTarget;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+            updateScrollButtonState();
+          });
+        }
+      };
+
+      scrollAnimRafRef.current = requestAnimationFrame(step);
+    };
+
+    const syncScrollForContainerResize = () => {
+      const nextClientHeight = el.clientHeight;
+      const nextScrollHeight = el.scrollHeight;
+      if (nextClientHeight <= 0) return;
+
+      if (nextClientHeight !== prevClientHeight) {
+        const deltaHeight = prevClientHeight - nextClientHeight;
+        const nextScrollTop = computeScrollTopOnContainerResize({
+          prevScrollTop: lastKnownScrollTopRef.current,
+          prevClientHeight,
+          nextClientHeight,
+          nextScrollHeight,
+          wasNearBottom: isNearBottomRef.current,
+        });
+
+        prevClientHeight = nextClientHeight;
+        const currentScrollTop = el.scrollTop;
+        const prefersReducedMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+        if (
+          shouldSmoothAnimateResize({
+            deltaHeight,
+            scrollDiff: nextScrollTop - currentScrollTop,
+            prefersReducedMotion,
+          })
+        ) {
+          animateResizeScrollTo(nextScrollTop, 230);
+        } else {
+          cancelActiveScrollAnimation();
+          isProgrammaticScrollRef.current = true;
+          el.scrollTop = nextScrollTop;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+            updateScrollButtonState();
+          });
+        }
+      } else if (isNearBottomRef.current && scrollAnimRafRef.current === null) {
+        // Content grew inside the message list while pinned to bottom — keep flush above composer
+        const target = Math.max(0, nextScrollHeight - nextClientHeight);
+        if (Math.abs(target - el.scrollTop) > 1) {
+          isProgrammaticScrollRef.current = true;
+          el.scrollTop = target;
+          lastKnownScrollTopRef.current = el.scrollTop;
+          if (programmaticResetRafRef.current !== null) {
+            cancelAnimationFrame(programmaticResetRafRef.current);
+          }
+          programmaticResetRafRef.current = requestAnimationFrame(() => {
+            programmaticResetRafRef.current = null;
+            isProgrammaticScrollRef.current = false;
+          });
+        }
+        setShowScrollToBottom(false);
+      } else {
+        updateScrollButtonState();
+      }
+    };
+
+    const handleScroll = () => {
+      // If the container height changed before ResizeObserver ran (Android Chrome),
+      // handle the resize first using the true pre-clamp lastKnownScrollTop.
+      if (el.clientHeight !== prevClientHeight) {
+        syncScrollForContainerResize();
+        return;
+      }
+      if (isProgrammaticScrollRef.current) {
+        lastKnownScrollTopRef.current = el.scrollTop;
+        return;
+      }
+      const nextPinned = computeAutoScrollStateAfterScroll({
+        scrollTop: el.scrollTop,
+        prevScrollTop: lastKnownScrollTopRef.current,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+        isProgrammaticScroll: false,
+        wasAutoScrollPinned: isNearBottomRef.current,
+        thresholdPx: 80,
+      });
+      lastKnownScrollTopRef.current = el.scrollTop;
+      isNearBottomRef.current = nextPinned;
+      updateScrollButtonState();
+    };
+
+    const handleUserScrollInterrupt = () => {
+      if (scrollAnimRafRef.current !== null) {
+        cancelActiveScrollAnimation();
+      }
+    };
+
+    const handleViewportResize = () => {
+      syncScrollForContainerResize();
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        syncScrollForContainerResize();
+      });
+    };
+
+    updateScrollButtonState();
+    el.addEventListener('scroll', handleScroll, { passive: true });
+    el.addEventListener('touchstart', handleUserScrollInterrupt, { passive: true });
+    el.addEventListener('wheel', handleUserScrollInterrupt, { passive: true });
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncScrollForContainerResize);
+      observer.observe(el);
+      if (messagesContentRef.current) {
+        observer.observe(messagesContentRef.current);
+      }
+    }
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', handleViewportResize);
+
+    return () => {
+      cancelActiveScrollAnimation();
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      el.removeEventListener('scroll', handleScroll);
+      el.removeEventListener('touchstart', handleUserScrollInterrupt);
+      el.removeEventListener('wheel', handleUserScrollInterrupt);
+      observer?.disconnect();
+      vv?.removeEventListener('resize', handleViewportResize);
+    };
+  }, [hasMessagesView, cancelActiveScrollAnimation]);
+
+  // Auto-resize composer textarea cleanly from exact single-row 40px up to 160px
+  // without allowing long placeholder text to inflate the empty composer on mobile.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (!input) {
+      el.style.height = '40px';
+      return;
+    }
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(40, Math.min(el.scrollHeight, 160))}px`;
+  }, [input, mode]);
+
+  // Clear stale error messages when switching between guest and authenticated user
+  useEffect(() => {
+    setError(null);
+  }, [user?.id]);
+
+  // Keep ref in sync for async streaming callbacks
+  useEffect(() => {
+    voiceChatOpenRef.current = voiceChatOpen;
+  }, [voiceChatOpen]);
+
+  // Close attach popover on outside click or Escape
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [attachMenuOpen]);
+
+  const notifyVoiceReply = (rawText: string) => {
+    if (!voiceChatOpenRef.current) return;
+    voiceReplyCounterRef.current += 1;
+    setLatestVoiceReply({ id: voiceReplyCounterRef.current, text: rawText });
+  };
+
+  const getModeOptions = (): Record<string, string> | undefined => {
+    if (mode === 'writing') {
+      return { tone: writingTone, format: writingFormat, audience: writingAudience };
+    }
+    if (mode === 'coding') {
+      return { language: codingLanguage, task: codingTask };
+    }
+    return undefined;
+  };
+
+  const handleModelChange = (nextModelId: string) => {
+    lastSyncedModelIdRef.current = nextModelId;
+    const nextModel = chatModels.find((m) => m.id === nextModelId);
+    if (nextModel) {
+      const detectedFamily = classifyModelProviderFamily(nextModel);
+      if (detectedFamily) {
+        setSelectedProviderFamily(detectedFamily);
+      }
+    }
+    onSelectModel(nextModelId);
+  };
+
+  const handleProviderFamilyChange = (nextFamily: AIProviderFamilyId) => {
+    setSelectedProviderFamily(nextFamily);
+    const nextModel = resolveDefaultModelForFamily(chatModels, nextFamily, activeModel?.id);
+    if (nextModel) {
+      lastSyncedModelIdRef.current = nextModel.id;
+      if (nextModel.id !== activeModel?.id) {
+        onSelectModel(nextModel.id);
+      }
+    }
+  };
+
+  const triggerFilePicker = (kind: 'all' | 'image') => {
+    setAttachMenuOpen(false);
+    if (isGuest) {
+      onOpenAuth('login', 'Log in or sign up for free to upload files and images.');
+      return;
+    }
+    if (kind === 'image') {
+      imageInputRef.current?.click();
+    } else {
+      fileInputRef.current?.click();
+    }
+  };
+
+  const handleStartDictation = () => {
+    if (isStreaming) return;
+    setAttachMenuOpen(false);
+    setError(null);
+    setIsDictating(true);
+  };
+
+  const handleDictationTranscribed = (transcript: string) => {
+    setIsDictating(false);
+    const cleaned = typeof transcript === 'string' ? transcript.trim() : '';
+    if (!cleaned) return;
+    setInput((prev) => {
+      const base = typeof prev === 'string' ? prev.trim() : '';
+      return base ? `${base} ${cleaned}` : cleaned;
+    });
+    window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 40);
+  };
+
+  const handleOpenVoiceChat = () => {
+    setAttachMenuOpen(false);
+    setIsDictating(false);
+    setError(null);
+    if (isGuest) {
+      if (!guestChatEnabled) {
+        onOpenAuth(
+          'login',
+          `Guest trial chats are currently paused. Log in or sign up for free to talk with ${siteName}.`
+        );
+        return;
+      }
+      if (!guestQuota.allowed || guestQuota.remaining <= 0) {
+        onOpenAuth(
+          'register',
+          `You've used all ${guestQuota.limit} free guest chats. Log in or sign up for free to continue with Live Voice.`
+        );
+        return;
+      }
+    }
+    setVoiceChatOpen(true);
+    voiceChatOpenRef.current = true;
+  };
+
+  const handleCloseVoiceChat = () => {
+    voiceChatOpenRef.current = false;
+    setVoiceChatOpen(false);
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || '');
+        resolve(raw.includes(',') ? raw.split(',')[1] : raw);
+      };
+      reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
+      reader.readAsDataURL(file);
+    });
+
+  const handleFileSelect = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setError(null);
+    setExtractingFiles(true);
+
+    const parsedList: AttachmentPayload[] = [];
+    const errors: string[] = [];
+
+    try {
+      for (const file of files.slice(0, 5 - attachments.length)) {
+        const lowerName = file.name.toLowerCase();
+        const isImage = file.type.startsWith('image/');
+        const isBinaryDoc =
+          file.type === 'application/pdf' ||
+          lowerName.endsWith('.pdf') ||
+          file.type ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+          lowerName.endsWith('.docx');
+
+        try {
+          if (isImage) {
+            const base64 = await readFileAsBase64(file);
+            parsedList.push({
+              id: crypto.randomUUID(),
+              name: file.name,
+              mimeType: file.type || 'image/png',
+              sizeBytes: file.size,
+              kind: 'image',
+              dataBase64: base64,
+            });
+          } else if (isBinaryDoc) {
+            const base64 = await readFileAsBase64(file);
+            const resolvedMime =
+              file.type ||
+              (lowerName.endsWith('.pdf')
+                ? 'application/pdf'
+                : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+            const extracted = await api.extractFileText({
+              fileName: file.name,
+              mimeType: resolvedMime,
+              dataBase64: base64,
+            });
+            parsedList.push({
+              id: crypto.randomUUID(),
+              name: extracted.pageCount
+                ? `${file.name} (${extracted.pageCount}p)`
+                : file.name,
+              mimeType: resolvedMime,
+              sizeBytes: file.size,
+              kind: 'text',
+              textContent: extracted.text,
+            });
+          } else {
+            const text = await file.text();
+            parsedList.push({
+              id: crypto.randomUUID(),
+              name: file.name,
+              mimeType: file.type || 'text/plain',
+              sizeBytes: file.size,
+              kind: 'text',
+              textContent: text.slice(0, 45000),
+            });
+          }
+        } catch (fileErr) {
+          errors.push(
+            fileErr instanceof Error
+              ? `${file.name}: ${fileErr.message}`
+              : `Could not read ${file.name}.`
+          );
+        }
+      }
+
+      if (parsedList.length > 0) {
+        setAttachments((prev) => [...prev, ...parsedList]);
+      }
+      if (errors.length > 0) {
+        setError(errors.join(' '));
+      }
+    } finally {
+      setExtractingFiles(false);
+    }
+  };
+
+  const executeGuestStream = async (opts: {
+    content: string;
+    regenerate?: boolean;
+    isVoiceMode?: boolean;
+  }) => {
+    if (isStreaming) return;
+    setError(null);
+
+    if (!guestQuota.allowed || guestQuota.remaining <= 0) {
+      onOpenAuth(
+        'register',
+        `You've used all ${guestQuota.limit} free guest chats. Log in or sign up for free to keep chatting with ${siteName}.`
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    cancelStreamTextFlush();
+    setThinkingContext({
+      prompt: opts.content,
+      hasAttachments: false,
+      isRegenerating: Boolean(opts.regenerate),
+    });
+    setIsStreaming(true);
+    setStreamingText('');
+
+    const historySnapshot = (
+      opts.regenerate && messages.length > 0 && messages[messages.length - 1].role === 'assistant'
+        ? messages.slice(0, -1)
+        : messages
+    )
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({
+        role: m.role as 'user' | 'assistant',
+        content: m.content,
+      }));
+
+    if (opts.regenerate) {
+      onMessagesChange((prev) => {
+        const lastIdx = prev.length - 1;
+        if (lastIdx >= 0 && prev[lastIdx].role === 'assistant') {
+          return prev.slice(0, lastIdx);
+        }
+        return prev;
+      });
+    } else {
+      onMessagesChange((prev) => [
+        ...prev,
+        {
+          id: 'guest-user-' + Date.now(),
+          conversationId: 'guest',
+          role: 'user',
+          content: opts.content,
+          modelId: activeModel?.id || 'mdl-or-free-router',
+          attachments: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          creditsCharged: 0,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    }
+
+    let accumulated = '';
+
+    try {
+      await streamGuestChatRequest(
+        {
+          content: opts.content,
+          modelId: activeModel?.id,
+          mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
+          isVoiceMode: opts.isVoiceMode,
+          history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
+        },
+        {
+          onChunk: (delta) => {
+            accumulated += delta;
+            scheduleStreamTextFlush(accumulated);
+          },
+          onDone: (summary) => {
+            cancelStreamTextFlush();
+            onMessagesChange((prev) => [
+              ...prev,
+              {
+                id: summary.assistantMessageId,
+                conversationId: 'guest',
+                role: 'assistant',
+                content: accumulated,
+                modelId: activeModel?.id || 'mdl-or-free-router',
+                attachments: [],
+                inputTokens: summary.inputTokens,
+                outputTokens: summary.outputTokens,
+                creditsCharged: 0,
+                createdAt: new Date().toISOString(),
+              },
+            ]);
+            onGuestQuotaChange({
+              used: summary.used,
+              remaining: summary.remaining,
+              limit: summary.limit,
+              allowed: summary.allowed,
+            });
+            setStreamingText('');
+            setIsStreaming(false);
+            notifyVoiceReply(accumulated);
+          },
+          onLimitReached: (msg, quota) => {
+            cancelStreamTextFlush();
+            // Roll back the unsent optimistic user message on hard limit
+            if (!opts.regenerate) {
+              onMessagesChange((prev) => prev.slice(0, -1));
+            }
+            onGuestQuotaChange({
+              used: quota.used,
+              remaining: quota.remaining,
+              limit: quota.limit,
+              allowed: false,
+            });
+            setStreamingText('');
+            setIsStreaming(false);
+            onOpenAuth('register', msg);
+          },
+          onError: (msg) => {
+            cancelStreamTextFlush();
+            setError(msg);
+            setIsStreaming(false);
+            setStreamingText('');
+          },
+        },
+        controller.signal
+      );
+    } catch (err) {
+      cancelStreamTextFlush();
+      if ((err as Error)?.name === 'AbortError') {
+        if (accumulated.trim()) {
+          onMessagesChange((prev) => [
+            ...prev,
+            {
+              id: 'guest-aborted-' + Date.now(),
+              conversationId: 'guest',
+              role: 'assistant',
+              content: accumulated,
+              modelId: activeModel?.id || 'mdl-or-free-router',
+              attachments: [],
+              inputTokens: 0,
+              outputTokens: 0,
+              creditsCharged: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+        }
+      } else {
+        setError(err instanceof Error ? err.message : 'Streaming connection interrupted.');
+      }
+      setStreamingText('');
+      setIsStreaming(false);
+    } finally {
+      abortRef.current = null;
+    }
+  };
+
+  const executeAuthenticatedStream = async (opts: {
+    content: string;
+    attachmentsToSend?: AttachmentPayload[];
+    replaceFromMessageId?: string;
+    regenerate?: boolean;
+    isVoiceMode?: boolean;
+  }) => {
+    if (!user || !activeModel || isStreaming) return;
+    setError(null);
+
+    if (activeModel.accessibleOnCurrentPlan === false) {
+      setError(
+        `Your ${user.planName} plan does not include ${activeModel.displayName}. Upgrade your plan or switch models.`
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    cancelStreamTextFlush();
+    setThinkingContext({
+      prompt: opts.content,
+      hasAttachments: Boolean(opts.attachmentsToSend && opts.attachmentsToSend.length > 0),
+      isRegenerating: Boolean(opts.regenerate),
+    });
+    setIsStreaming(true);
+    setStreamingText('');
+
+    const optimisticUserId = 'temp-user-' + Date.now();
+    if (opts.replaceFromMessageId) {
+      onMessagesChange((prev) => {
+        const idx = prev.findIndex((m) => m.id === opts.replaceFromMessageId);
+        const kept = idx === -1 ? prev : prev.slice(0, idx);
+        return [
+          ...kept,
+          {
+            id: optimisticUserId,
+            conversationId: conversation?.id || 'pending',
+            role: 'user',
+            content: opts.content,
+            modelId: activeModel.id,
+            attachments: opts.attachmentsToSend ?? [],
+            inputTokens: 0,
+            outputTokens: 0,
+            creditsCharged: 0,
+            createdAt: new Date().toISOString(),
+          },
+        ];
+      });
+    } else if (opts.regenerate) {
+      onMessagesChange((prev) => {
+        const lastIdx = prev.length - 1;
+        if (lastIdx >= 0 && prev[lastIdx].role === 'assistant') {
+          return prev.slice(0, lastIdx);
+        }
+        return prev;
+      });
+    } else {
+      onMessagesChange((prev) => [
+        ...prev,
+        {
+          id: optimisticUserId,
+          conversationId: conversation?.id || 'pending',
+          role: 'user',
+          content: opts.content,
+          modelId: activeModel.id,
+          attachments: opts.attachmentsToSend ?? [],
+          inputTokens: 0,
+          outputTokens: 0,
+          creditsCharged: 0,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    }
+
+    let resolvedConvId = conversation?.id || '';
+    let serverAccepted = false;
+    let accumulated = '';
+
+    const rollbackUnsentOptimistic = () => {
+      if (!serverAccepted && !opts.regenerate && !opts.replaceFromMessageId) {
+        onMessagesChange((prev) => prev.filter((m) => m.id !== optimisticUserId));
+        if (!opts.isVoiceMode) {
+          setInput((curr) => (curr.trim() ? curr : opts.content));
+        }
+      }
+    };
+
+    try {
+      await streamChatRequest(
+        {
+          conversationId: conversation?.id,
+          projectId: conversation ? undefined : activeProjectId,
+          modelId: activeModel.id,
+          mode,
+          content: opts.content,
+          modeOptions: getModeOptions(),
+          attachments: opts.attachmentsToSend,
+          idempotencyKey: 'chat-' + crypto.randomUUID(),
+          replaceFromMessageId: opts.replaceFromMessageId,
+          regenerate: opts.regenerate,
+          isVoiceMode: opts.isVoiceMode,
+        },
+        {
+          onMeta: (meta) => {
+            serverAccepted = true;
+            resolvedConvId = meta.conversationId;
+          },
+          onChunk: (delta) => {
+            serverAccepted = true;
+            accumulated += delta;
+            scheduleStreamTextFlush(accumulated);
+          },
+          onDone: (summary) => {
+            cancelStreamTextFlush();
+            serverAccepted = true;
+            resolvedConvId = summary.conversationId;
+            onMessagesChange((prev) => [
+              ...prev,
+              {
+                id: summary.assistantMessageId,
+                conversationId: summary.conversationId,
+                role: 'assistant',
+                content: accumulated,
+                modelId: activeModel.id,
+                attachments: [],
+                inputTokens: summary.inputTokens,
+                outputTokens: summary.outputTokens,
+                creditsCharged: summary.creditsUsed,
+                createdAt: new Date().toISOString(),
+              },
+            ]);
+            setStreamingText('');
+            setIsStreaming(false);
+            onConversationSynced(summary.conversationId, summary.creditsBalance);
+            notifyVoiceReply(accumulated);
+          },
+          onError: (msg) => {
+            cancelStreamTextFlush();
+            rollbackUnsentOptimistic();
+            setError(msg);
+            setIsStreaming(false);
+            setStreamingText('');
+          },
+        },
+        controller.signal
+      );
+    } catch (err) {
+      cancelStreamTextFlush();
+      if ((err as Error)?.name === 'AbortError') {
+        if (accumulated.trim()) {
+          onMessagesChange((prev) => [
+            ...prev,
+            {
+              id: 'aborted-' + Date.now(),
+              conversationId: resolvedConvId || 'pending',
+              role: 'assistant',
+              content: accumulated + '\n\n*[Generation stopped]*',
+              modelId: activeModel.id,
+              attachments: [],
+              inputTokens: 0,
+              outputTokens: 0,
+              creditsCharged: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+        } else {
+          rollbackUnsentOptimistic();
+        }
+        if (resolvedConvId) {
+          onConversationSynced(resolvedConvId);
+        }
+      } else {
+        rollbackUnsentOptimistic();
+        setError(err instanceof Error ? err.message : 'Streaming connection interrupted.');
+      }
+      setStreamingText('');
+      setIsStreaming(false);
+    } finally {
+      abortRef.current = null;
+    }
+  };
+
+  const submitVoicePrompt = (spokenText: string) => {
+    const trimmed = typeof spokenText === 'string' ? spokenText.trim() : '';
+    if (!trimmed || isStreaming) return;
+    if (isGuest) {
+      if (!guestQuota.allowed || guestQuota.remaining <= 0) {
+        handleCloseVoiceChat();
+        onOpenAuth(
+          'register',
+          `You've used all ${guestQuota.limit} free guest chats. Log in or sign up for free to continue.`
+        );
+        return;
+      }
+      void executeGuestStream({ content: trimmed, isVoiceMode: true });
+      return;
+    }
+    void executeAuthenticatedStream({ content: trimmed, isVoiceMode: true });
+  };
+
+  const handleSend = () => {
+    const trimmed = input.trim();
+    if (!trimmed && attachments.length === 0) return;
+    if (isDictating) {
+      setIsDictating(false);
+    }
+
+    if (isGuest) {
+      if (!guestChatEnabled) {
+        onOpenAuth(
+          'login',
+          `Guest trial chats are currently paused. Log in or sign up for free to chat with ${siteName}.`
+        );
+        return;
+      }
+      if (!guestQuota.allowed || guestQuota.remaining <= 0) {
+        onOpenAuth(
+          'register',
+          `You've used all ${guestQuota.limit} free guest chats. Log in or sign up for free to continue.`
+        );
+        return;
+      }
+      setInput('');
+      void executeGuestStream({ content: trimmed });
+      return;
+    }
+
+    const promptText =
+      trimmed || `Analyze the attached file(s): ${attachments.map((a) => a.name).join(', ')}`;
+    const filesToSend = [...attachments];
+    setInput('');
+    setAttachments([]);
+    void executeAuthenticatedStream({ content: promptText, attachmentsToSend: filesToSend });
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  };
+
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
+  const handleCopyMessage = useCallback(async (msg: ChatMessage) => {
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      setCopiedId(msg.id);
+      setTimeout(() => setCopiedId(null), 1600);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleStartEditMessage = useCallback((msg: ChatMessage) => {
+    setEditingMessageId(msg.id);
+    setEditDraft(msg.content);
+  }, []);
+
+  const handleCancelEditMessage = useCallback(() => {
+    setEditingMessageId(null);
+  }, []);
+
+  const handleRegenerate = () => {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    if (!lastUser) return;
+    if (isGuest) {
+      void executeGuestStream({ content: lastUser.content, regenerate: true });
+    } else {
+      void executeAuthenticatedStream({ content: lastUser.content, regenerate: true });
+    }
+  };
+
+  const handleSaveEdit = (msg: ChatMessage) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+    setEditingMessageId(null);
+    setEditDraft('');
+    if (!isGuest) {
+      void executeAuthenticatedStream({ content: trimmed, replaceFromMessageId: msg.id });
+    }
+  };
+
+  const regenerateRef = useRef(handleRegenerate);
+  regenerateRef.current = handleRegenerate;
+  const saveEditRef = useRef(handleSaveEdit);
+  saveEditRef.current = handleSaveEdit;
+
+  const stableRegenerate = useCallback(() => {
+    regenerateRef.current();
+  }, []);
+
+  const stableSaveEdit = useCallback((msg: ChatMessage) => {
+    saveEditRef.current(msg);
+  }, []);
+
+  const modeMeta = MODE_HEADINGS[mode];
+  const hasDraft = Boolean(input.trim() || attachments.length > 0);
+  const isEmpty = messages.length === 0 && !isStreaming;
+
+  const composerElement = (
+    <div className="w-full max-w-3xl mx-auto">
+      {(attachments.length > 0 || extractingFiles) && (
+        <div className="mb-2.5 flex flex-wrap gap-2 px-1">
+          {extractingFiles && (
+            <div className="inline-flex items-center gap-2 rounded-xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-[#F7F7F7] dark:bg-[#2A2A2A] px-3 py-1.5 text-xs text-[#5C5C5C] dark:text-[#A1A1AA]">
+              <Sparkles className="w-3.5 h-3.5 animate-pulse text-[#4F6BFF]" />
+              <span>Reading document...</span>
+            </div>
+          )}
+          {attachments.map((att) => (
+            <div
+              key={att.id}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-[#F7F7F7] dark:bg-[#2A2A2A] px-3 py-1.5 text-xs text-[#262626] dark:text-[#E5E5E5]"
+            >
+              {att.kind === 'image' ? (
+                <ImageIcon className="w-3.5 h-3.5 text-[#4F6BFF]" />
+              ) : (
+                <FileText className="w-3.5 h-3.5 text-[#7C5CFF]" />
+              )}
+              <span className="max-w-[160px] truncate">{att.name}</span>
+              <button
+                type="button"
+                onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                aria-label={`Remove ${att.name}`}
+                className="text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="relative rounded-[24px] border border-[#E6E6E8] dark:border-[#3D3D3D] bg-white dark:bg-[#2B2B2B] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] hover:border-[#D4D4D8] dark:hover:border-[#4F4F4F] px-2.5 sm:px-3 pt-2 pb-2 transition-all duration-200 focus-within:border-[#C7C7CC] dark:focus-within:border-[#606060] focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.09)] dark:focus-within:shadow-[0_6px_24px_rgba(0,0,0,0.34)]">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/*,.pdf,.docx,.txt,.md,.json,.csv,.ts,.tsx,.js,.jsx,.py,.sql,.html,.css,.xml"
+          onChange={handleFileSelect}
+          className="hidden"
+        />
+        <input
+          ref={imageInputRef}
+          type="file"
+          multiple
+          accept="image/*"
+          onChange={handleFileSelect}
+          className="hidden"
+        />
+
+        {isDictating ? (
+          <InlineDictationBar
+            onTranscribed={handleDictationTranscribed}
+            onCancel={() => setIsDictating(false)}
+            onError={(msg) => setError(msg)}
+          />
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="chat-composer" className="sr-only">
+              {modeMeta.placeholder}
+            </label>
+            <textarea
+              ref={textareaRef}
+              id="chat-composer"
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              disabled={isStreaming}
+              placeholder={modeMeta.placeholder}
+              className={`w-full min-w-0 max-h-40 resize-none bg-transparent pt-1 pb-0.5 px-1.5 text-[16px] sm:text-[14.5px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
+                !input ? 'h-9 overflow-hidden' : ''
+              }`}
+            />
+
+            {/* Bottom Composer Toolbar: Attach (+) + Filtered Model Switcher (left) | Mic + Primary Action (right) */}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1 min-w-0 flex-1">
+                {/* ChatGPT-style Multi-Option Attach (+) Menu */}
+                <div ref={attachMenuRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setAttachMenuOpen((prev) => !prev)}
+                    disabled={isStreaming}
+                    aria-label="Add photos, files, or tools"
+                    aria-expanded={attachMenuOpen}
+                    aria-haspopup="menu"
+                    className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
+                      attachMenuOpen
+                        ? 'bg-[#EFEFEF] dark:bg-[#3F3F3F] text-[#0D0D0D] dark:text-white'
+                        : 'text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D]'
+                    }`}
+                  >
+                    <Plus
+                      className={`w-[20px] h-[20px] stroke-[1.9] transition-transform duration-200 ${
+                        attachMenuOpen ? 'rotate-45' : ''
+                      }`}
+                    />
+                  </button>
+
+                  <AnimatePresence>
+                    {attachMenuOpen && (
+                      <motion.div
+                        key="attach-menu-popover"
+                        role="menu"
+                        aria-label="Attachment and tool options"
+                        variants={popoverVariants}
+                        initial="initial"
+                        animate="animate"
+                        exit="exit"
+                        className="absolute bottom-full left-0 mb-2.5 w-60 rounded-2xl border border-[#E5E5E5] dark:border-[#3A3A3A] bg-white dark:bg-[#262626] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 z-40 origin-bottom-left"
+                      >
+                        {fileUploadEnabled && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => triggerFilePicker('all')}
+                              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                            >
+                              <Paperclip className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                              <span>Add photos &amp; files</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => triggerFilePicker('image')}
+                              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                            >
+                              <ImageIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                              <span>Upload image</span>
+                            </button>
+                            <div className="my-1.5 border-t border-[#EBEBEB] dark:border-[#383838]" />
+                          </>
+                        )}
+
+                        {imageStudioEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('images');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Create image</span>
+                          </button>
+                        )}
+                        {videoStudioEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('videos');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Create video</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            onNavigateSection?.('writing');
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <PenTool className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>AI Writing</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            onNavigateSection?.('coding');
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                        >
+                          <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                          <span>AI Coding</span>
+                        </button>
+                        {fileUploadEnabled && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onNavigateSection?.('file');
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Analyze document</span>
+                          </button>
+                        )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+
+                {/* Inline Model Switcher (filtered strictly by top-bar AI provider selection) */}
+                <ModelSelectorDropdown
+                  models={familyModels}
+                  selectedModelId={activeModel?.id || ''}
+                  onSelectModel={handleModelChange}
+                  isGuest={isGuest}
+                  variant="composer"
+                  placement="top"
+                  leadingIcon={<ProviderBrandLogo family={selectedProviderFamily} size="sm" />}
+                  label={`Select ${activeFamilyMeta.label} model`}
+                  emptyText={
+                    chatModels.length === 0
+                      ? 'Loading models...'
+                      : `No ${activeFamilyMeta.label} models`
+                  }
+                  testId="composer-model-selector"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {/* ChatGPT-style Voice Dictation Mic Button (Auto-detects any spoken language) */}
+                {voiceChatEnabled && (
+                  <button
+                    type="button"
+                    onClick={handleStartDictation}
+                    disabled={isStreaming}
+                    aria-label="Voice dictation"
+                    title="Dictate in any language"
+                    className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center text-[#1A1A1A] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#3D3D3D] active:scale-95 transition-all disabled:opacity-40"
+                  >
+                    <Mic className="w-[19px] h-[19px] stroke-[1.9]" />
+                  </button>
+                )}
+
+                {/* Rightmost Circular Primary Action: Smooth animated swap between Stop / Send / Live Voice */}
+                <AnimatePresence mode="popLayout" initial={false}>
+                  {isStreaming ? (
+                    <motion.button
+                      key="action-stop"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleStop}
+                      aria-label="Stop generating"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] hover:opacity-85 active:scale-95 transition-opacity duration-150"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </motion.button>
+                  ) : hasDraft ? (
+                    <motion.button
+                      key="action-send"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleSend}
+                      aria-label="Send message"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.3)] active:scale-95 transition-colors duration-150"
+                    >
+                      <ArrowUp className="w-[18px] h-[18px] stroke-[2.3]" />
+                    </motion.button>
+                  ) : voiceChatEnabled ? (
+                    <motion.button
+                      key="action-voice"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleOpenVoiceChat}
+                      aria-label="Start live voice chat"
+                      title="Live Voice (Auto language)"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-[0_2px_10px_rgba(37,99,235,0.32)] active:scale-95 transition-colors duration-150"
+                    >
+                      <AudioLines className="w-[19px] h-[19px] stroke-[2.1]" />
+                    </motion.button>
+                  ) : (
+                    <motion.button
+                      key="action-disabled"
+                      variants={composerActionVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      type="button"
+                      onClick={handleSend}
+                      disabled
+                      aria-label="Send message"
+                      className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-[#A3BCF7] dark:bg-[#2F4B85] text-white/95 transition-colors duration-150 disabled:cursor-default"
+                    >
+                      <ArrowUp className="w-[18px] h-[18px] stroke-[2.3]" />
+                    </motion.button>
+                  )}
+                </AnimatePresence>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <p className="mt-2 text-center text-[11.5px] sm:text-xs text-[#737373] dark:text-[#9A9A9A]">
+        {isGuest ? (
+          !guestChatEnabled ? (
+            <span>
+              Guest trial chats are currently paused ·{' '}
+              <button
+                type="button"
+                onClick={() => onOpenAuth('login', 'Log in or sign up for free to start chatting.')}
+                className="underline font-medium text-[#0D0D0D] dark:text-white"
+              >
+                Log in or sign up
+              </button>
+            </span>
+          ) : guestQuota.remaining > 0 ? (
+            <span className="tabular-nums">
+              {guestQuota.remaining} of {guestQuota.limit} free guest chats remaining ·{' '}
+              <button
+                type="button"
+                onClick={() => onOpenAuth('register')}
+                className="underline hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+              >
+                Sign up for free
+              </button>
+            </span>
+          ) : (
+            <span>
+              You&apos;ve reached the {guestQuota.limit}-chat guest limit ·{' '}
+              <button
+                type="button"
+                onClick={() => onOpenAuth('login', 'Log in or sign up for free to continue chatting.')}
+                className="underline font-medium text-[#0D0D0D] dark:text-white"
+              >
+                Log in or sign up to continue
+              </button>
+            </span>
+          )
+        ) : (
+          <span className="tabular-nums hidden sm:inline">
+            {user.planName} · {user.creditsBalance.toLocaleString()} credits available
+          </span>
+        )}
+      </p>
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col h-full min-h-0 w-full max-w-full overflow-hidden bg-white dark:bg-[#212121]">
+      {/* Clean Minimal Top Bar permanently pinned at the top of the locked app shell */}
+      <header
+        data-testid="chat-header"
+        className={`shrink-0 z-20 min-h-[54px] sm:min-h-[56px] px-3 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2 bg-white/95 dark:bg-[#212121]/95 backdrop-blur-md transition-colors ${
+          !isEmpty
+            ? 'border-b border-[#EFEFEF] dark:border-[#2E2E2E]'
+            : 'border-b border-transparent'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+          {/* Mobile circular two-line menu button */}
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="Open navigation menu"
+            className="lg:hidden w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
+          >
+            <svg
+              className="w-[17px] h-[17px]"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <line x1="3.5" y1="7" x2="16.5" y2="7" />
+              <line x1="3.5" y1="13" x2="11.5" y2="13" />
+            </svg>
+          </button>
+
+          {/* Desktop re-open sidebar button when collapsed */}
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={onOpenSidebar}
+              aria-label="Expand sidebar"
+              className="hidden lg:inline-flex w-9 h-9 rounded-full text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] items-center justify-center transition-colors shrink-0"
+            >
+              <PanelLeft className="w-[18px] h-[18px]" />
+            </button>
+          )}
+
+          {/* Top-Bar AI Provider Switcher (Admin-enabled providers with official logos) */}
+          <div className="min-w-0 flex-1 max-w-[180px] sm:max-w-[260px] md:max-w-[300px]">
+            <ProviderSelectorDropdown
+              selectedFamily={selectedProviderFamily}
+              onSelectFamily={handleProviderFamilyChange}
+              modelCountsByFamily={modelCountsByFamily}
+              visibleFamilies={visibleProviderFamilies}
+            />
+          </div>
+
+          {/* Post-login Get Plus soft-blue pill (hidden for premium package users) */}
+          {!isGuest && !isPremiumUser && (
+            <button
+              type="button"
+              onClick={onOpenUpgrade}
+              className="inline-flex items-center gap-1 h-8 px-2.5 sm:px-3 rounded-full bg-[#EBF3FF] hover:bg-[#DCEBFF] dark:bg-[#1E314F] dark:hover:bg-[#253C60] text-[#2563EB] dark:text-[#7AB3FF] text-[12px] sm:text-[12.5px] font-semibold transition-colors whitespace-nowrap shrink-0 active:scale-[0.98]"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Get Plus</span>
+            </button>
+          )}
+        </div>
+
+        {/* Right Top Actions: Guest Log in / Logged-in New Chat & Save */}
+        <div className="flex items-center gap-2 shrink-0">
+          {isGuest ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('login')}
+                className="h-9 px-4 rounded-full text-[13.5px] font-medium bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] active:scale-[0.98] transition-all whitespace-nowrap"
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('register')}
+                className="hidden sm:inline-flex h-9 px-3.5 items-center rounded-full text-[13.5px] font-medium border border-[#D9D9D9] dark:border-[#424242] bg-white dark:bg-transparent text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors whitespace-nowrap"
+              >
+                Sign up for free
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="hidden md:inline text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA] px-2">
+                {user.creditsBalance.toLocaleString()} credits
+              </span>
+              {conversation && (
+                <button
+                  type="button"
+                  onClick={() => onToggleSaveConversation(conversation)}
+                  aria-label={
+                    conversation.isSaved ? 'Remove from saved conversations' : 'Save conversation'
+                  }
+                  className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    conversation.isSaved
+                      ? 'border-[#0D0D0D] dark:border-white text-[#0D0D0D] dark:text-white bg-[#F4F4F4] dark:bg-[#2F2F2F]'
+                      : 'border-[#E5E5E5] dark:border-[#3A3A3A] text-[#5C5C5C] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                  }`}
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{conversation.isSaved ? 'Saved' : 'Save'}</span>
+                </button>
+              )}
+              {onNewChat && (
+                <button
+                  type="button"
+                  onClick={onNewChat}
+                  aria-label="New chat"
+                  title="New chat"
+                  className="w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+                >
+                  <SquarePen className="w-[17px] h-[17px] stroke-[1.9]" />
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* Compact Mode-Specific Controls for Writing / Coding (single-row swipeable on mobile) */}
+      {(mode === 'writing' || mode === 'coding') && (
+        <div
+          data-testid="mode-controls-bar"
+          className="shrink-0 w-full max-w-full overflow-x-auto px-3 sm:px-5 py-2 border-y border-[#EFEFEF] dark:border-[#2E2E2E] bg-[#FAFAFA] dark:bg-[#1B1B1B] flex items-center justify-start sm:justify-center gap-2.5 sm:gap-4 text-xs"
+        >
+          {mode === 'writing' ? (
+            <>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+                  Tone
+                </label>
+                <CustomSelectDropdown
+                  id="writing-tone"
+                  variant="compact"
+                  ariaLabel="Writing tone"
+                  value={writingTone}
+                  onChange={setWritingTone}
+                  options={[
+                    { value: 'Executive & Clear', label: 'Executive & Clear' },
+                    { value: 'Technical & Analytical', label: 'Technical & Analytical' },
+                    { value: 'Persuasive & Concise', label: 'Persuasive & Concise' },
+                    { value: 'Academic & Formal', label: 'Academic & Formal' },
+                  ]}
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+                  Format
+                </label>
+                <CustomSelectDropdown
+                  id="writing-format"
+                  variant="compact"
+                  ariaLabel="Writing format"
+                  value={writingFormat}
+                  onChange={setWritingFormat}
+                  options={[
+                    { value: 'Article / Memo', label: 'Article / Memo' },
+                    { value: 'Product Specification', label: 'Product Specification' },
+                    { value: 'Email Sequence', label: 'Email Sequence' },
+                    { value: 'Release Notes', label: 'Release Notes' },
+                  ]}
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+                  Audience
+                </label>
+                <input
+                  id="writing-audience"
+                  type="text"
+                  value={writingAudience}
+                  onChange={(e) => setWritingAudience(e.target.value)}
+                  className="w-32 sm:w-36 min-h-[32px] rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[13px] sm:text-xs text-[#0D0D0D] dark:text-[#ECECEC]"
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="coding-lang" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+                  Language
+                </label>
+                <CustomSelectDropdown
+                  id="coding-lang"
+                  variant="compact"
+                  ariaLabel="Coding language"
+                  value={codingLanguage}
+                  onChange={setCodingLanguage}
+                  options={[
+                    { value: 'TypeScript', label: 'TypeScript' },
+                    { value: 'Python', label: 'Python' },
+                    { value: 'Go', label: 'Go' },
+                    { value: 'Rust', label: 'Rust' },
+                    { value: 'SQL / PostgreSQL', label: 'SQL / PostgreSQL' },
+                  ]}
+                />
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label htmlFor="coding-task" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
+                  Task
+                </label>
+                <CustomSelectDropdown
+                  id="coding-task"
+                  variant="compact"
+                  ariaLabel="Coding task"
+                  value={codingTask}
+                  onChange={setCodingTask}
+                  options={[
+                    { value: 'Build & Architect', label: 'Build & Architect' },
+                    { value: 'Root-Cause Debug', label: 'Root-Cause Debug' },
+                    { value: 'Refactor & Optimize', label: 'Refactor & Optimize' },
+                    { value: 'Security Review', label: 'Security Review' },
+                  ]}
+                />
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Main Chat Canvas: Mobile thumb-zone bottom composer + Desktop balanced center canvas */}
+      {isEmpty ? (
+        <motion.div
+          key={`empty-${mode}-${isGuest ? 'guest' : 'auth'}`}
+          variants={pageRouteVariants}
+          initial="initial"
+          animate="animate"
+          className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden flex flex-col lg:items-center lg:justify-center px-3.5 sm:px-6 lg:pb-16"
+        >
+          {/* Upper Canvas: centered heading on mobile pre-login & all desktop modes */}
+          <div className="flex-1 lg:flex-none flex flex-col items-center justify-center w-full max-w-3xl mx-auto">
+            {activeProjectName && (
+              <p className="mb-2 text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
+                Project · {activeProjectName}
+              </p>
+            )}
+            <h1
+              className={`font-display text-[23px] sm:text-[28px] lg:text-[30px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance ${
+                !isGuest && mode === 'chat' ? 'hidden lg:block lg:mb-6' : 'mb-4 lg:mb-6'
+              }`}
+            >
+              {modeMeta.heading}
+            </h1>
+
+            {error && (
+              <div
+                role="alert"
+                className="w-full mb-4 rounded-2xl border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setError(null)}
+                  aria-label="Dismiss error"
+                  className="p-0.5 hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Mobile Post-Login Clean Unboxed Quick Actions docked above composer */}
+          {!isGuest && mode === 'chat' && (
+            <div
+              data-testid="mobile-quick-shortcuts"
+              className="lg:hidden w-full max-w-3xl mx-auto mb-3 px-1.5 flex flex-col items-start gap-2"
+            >
+              {imageStudioEnabled && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateSection?.('images')}
+                  className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                >
+                  <ImageIcon className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                  <span>Create an image</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateSection?.('writing')}
+                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+              >
+                <Pencil className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <span>Write or edit</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateSection?.('coding')}
+                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+              >
+                <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <span>Help with code</span>
+              </button>
+            </div>
+          )}
+
+          {/* Bottom-pinned composer on mobile, centered composer on desktop */}
+          <div className="zelora-safe-bottom shrink-0 w-full max-w-3xl mx-auto pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:pb-0">
+            {composerElement}
+
+            {/* Subtle Desktop Quick Starters with crisp staggered reveal */}
+            <motion.div
+              variants={staggerContainerVariants}
+              initial="initial"
+              animate="animate"
+              className="hidden lg:flex mt-5 flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto"
+            >
+              {QUICK_STARTERS[mode].map((starter) => (
+                <motion.button
+                  key={starter.label}
+                  variants={staggerItemVariants}
+                  type="button"
+                  onClick={() => {
+                    setInput(starter.prompt);
+                    textareaRef.current?.focus();
+                  }}
+                  className="px-3.5 py-1.5 rounded-full border border-[#E5E5E5] dark:border-[#383838] bg-white dark:bg-[#262626] text-xs font-medium text-[#404040] dark:text-[#D4D4D8] hover:border-[#BDBDBD] dark:hover:border-[#525252] hover:bg-[#F7F7F7] dark:hover:bg-[#303030] hover:-translate-y-[1px] active:scale-[0.98] transition-all duration-150"
+                >
+                  {starter.label}
+                </motion.button>
+              ))}
+            </motion.div>
+
+            {mode === 'file' && (
+              <div className="mt-3 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => triggerFilePicker('all')}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#E5E5E5] dark:border-[#3A3A3A] text-xs font-medium text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Choose PDF, DOCX, text, or image files</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </motion.div>
+      ) : (
+        <>
+          <div
+            ref={scrollContainerRef}
+            data-testid="chat-message-scroller"
+            className="flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] px-3.5 sm:px-6 pt-3.5 pb-8"
+          >
+            <div ref={messagesContentRef} className="w-full max-w-3xl min-w-0 mx-auto space-y-5 sm:space-y-6">
+              {messages.map((msg, idx) => {
+                const isLastAssistant = msg.role !== 'user' && idx === messages.length - 1;
+                const isEditingThis = editingMessageId === msg.id;
+                return (
+                  <ChatMessageRow
+                    key={msg.id}
+                    msg={msg}
+                    isLastAssistant={isLastAssistant}
+                    isGuest={isGuest}
+                    isStreaming={isStreaming}
+                    isCopied={copiedId === msg.id}
+                    isEditing={isEditingThis}
+                    editDraft={isEditingThis ? editDraft : ''}
+                    onEditDraftChange={setEditDraft}
+                    onStartEdit={handleStartEditMessage}
+                    onCancelEdit={handleCancelEditMessage}
+                    onSaveEdit={stableSaveEdit}
+                    onCopy={handleCopyMessage}
+                    onRegenerate={stableRegenerate}
+                  />
+                );
+              })}
+
+              {isStreaming && (
+                <article className="w-full min-w-0 max-w-full">
+                  <AnimatePresence mode="wait" initial={false}>
+                    {streamingText ? (
+                      <motion.div
+                        key="streaming-content"
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                        className="w-full min-w-0 max-w-full"
+                      >
+                        <div className="w-full min-w-0 max-w-full text-[14.5px] sm:text-[15px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
+                          <MarkdownRenderer content={streamingText} />
+                        </div>
+                        <ThinkingStatusIndicator
+                          mode={mode}
+                          prompt={thinkingContext.prompt}
+                          hasAttachments={thinkingContext.hasAttachments}
+                          isRegenerating={thinkingContext.isRegenerating}
+                          isStreamingTokens
+                        />
+                      </motion.div>
+                    ) : (
+                      <ThinkingStatusIndicator
+                        key="waiting-status"
+                        mode={mode}
+                        prompt={thinkingContext.prompt}
+                        hasAttachments={thinkingContext.hasAttachments}
+                        isRegenerating={thinkingContext.isRegenerating}
+                      />
+                    )}
+                  </AnimatePresence>
+                </article>
+              )}
+
+              <div ref={scrollEndRef} />
+            </div>
+          </div>
+
+          {error && (
+            <div className="shrink-0 px-4 sm:px-6 pb-2">
+              <div
+                role="alert"
+                className="max-w-3xl mx-auto rounded-2xl border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isGuest &&
+                  !error.toLowerCase().includes('openrouter') &&
+                  !error.toLowerCase().includes('api key') &&
+                  (error.toLowerCase().includes('upgrade') ||
+                    error.toLowerCase().includes('insufficient credits')) ? (
+                    <button
+                      type="button"
+                      onClick={onOpenUpgrade}
+                      className="underline font-medium whitespace-nowrap"
+                    >
+                      View Plans
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => setError(null)}
+                    aria-label="Dismiss error"
+                    className="p-0.5 hover:opacity-75"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Bottom Floating Pill Composer permanently anchored above keyboard/safe-area */}
+          <div
+            data-testid="chat-composer-dock"
+            className="zelora-safe-bottom relative shrink-0 w-full max-w-full px-3 sm:px-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 bg-white dark:bg-[#212121]"
+          >
+            <AnimatePresence>
+              {showScrollToBottom && (
+                <motion.button
+                  key="scroll-to-bottom-btn"
+                  type="button"
+                  data-testid="scroll-to-bottom-btn"
+                  aria-label="Scroll to latest message"
+                  initial={{ opacity: 0, y: 10, scale: 0.9 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.9 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  onClick={() => scrollToBottom('smooth')}
+                  className="absolute -top-11 left-1/2 -translate-x-1/2 z-20 w-9 h-9 rounded-full bg-white dark:bg-[#2E2E2E] border border-[#E5E5E5] dark:border-[#424242] shadow-[0_4px_14px_rgba(0,0,0,0.12)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F5F5F5] dark:hover:bg-[#383838] active:scale-95 transition-colors"
+                >
+                  <ArrowDown className="w-4 h-4 stroke-[2.2]" />
+                </motion.button>
+              )}
+            </AnimatePresence>
+            {composerElement}
+          </div>
+        </>
+      )}
+
+      {/* Full-Screen ChatGPT-Style Live Voice Listener */}
+      <VoiceChatOverlay
+        open={voiceChatOpen}
+        modelName={activeModel?.displayName || siteName}
+        siteName={siteName}
+        isStreaming={isStreaming}
+        streamingText={streamingText}
+        latestReply={latestVoiceReply}
+        onSendVoicePrompt={submitVoicePrompt}
+        onStopStreaming={handleStop}
+        onNewChat={onNewChat}
+        onClose={handleCloseVoiceChat}
+      />
+    </div>
+  );
+}

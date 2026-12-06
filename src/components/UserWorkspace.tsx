@@ -1,0 +1,2025 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  BarChart3,
+  Bookmark,
+  Check,
+  Clapperboard,
+  Code2,
+  CreditCard,
+  FileText,
+  Folder,
+  FolderPlus,
+  Image as ImageIcon,
+  LayoutGrid,
+  Library,
+  Lock,
+  LogOut,
+  Megaphone,
+  MessageCircle,
+  Moon,
+  PanelLeft,
+  PenTool,
+  Pencil,
+  Pin,
+  PinOff,
+  Receipt,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  SquarePen,
+  Sun,
+  Tag,
+  Trash2,
+  User as UserIcon,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type {
+  AIModelRecord,
+  BillingCycle,
+  ChatMessage,
+  Conversation,
+  ProjectRecord,
+  PromoCampaignConfig,
+  RuntimeConfigMap,
+  SubscriptionPlanRecord,
+  UserProfile,
+  WorkspaceMode,
+} from '../../shared/types';
+import {
+  GUEST_FREE_CHAT_LIMIT,
+  calculatePlanEffectivePricing,
+  formatUsdPrice,
+  isChatCapableModel,
+  isPremiumSubscription,
+  isPromoCampaignActive,
+} from '../../shared/billingLogic';
+import {
+  DEFAULT_MANUAL_BDT_RATE,
+  calculateManualBdtAmount,
+} from '../../shared/manualPaymentLogic';
+import {
+  parseAndroidLaunchIntent,
+  stripAndroidLaunchParams,
+} from '../../shared/twaUtils';
+import { api } from '../lib/api';
+import {
+  pageRouteVariants,
+  popoverVariants,
+} from '../lib/motionConfig';
+import {
+  deleteFirestoreConversation,
+  deleteFirestoreProject,
+  saveFirestoreMessages,
+  saveFirestoreUsageLog,
+  subscribeFirestoreConversations,
+  subscribeFirestoreMessages,
+  subscribeFirestoreProjects,
+  upsertFirestoreConversation,
+  upsertFirestoreProject,
+} from '../lib/firestoreSync';
+import { ChatInterface, type GuestQuotaState } from './ChatInterface';
+import { ImageStudio } from './ImageStudio';
+import { VideoStudio } from './VideoStudio';
+import {
+  SettingsProfileView,
+  SubscriptionBillingView,
+  UsageCreditsView,
+} from './AccountViews';
+import type { LegalDocType } from './LegalPageView';
+import { MobileSwipeDrawer } from './MobileSwipeDrawer';
+import { PWAInstallButton } from './PWAInstallButton';
+
+type WorkspaceSection =
+  | 'chat'
+  | 'writing'
+  | 'coding'
+  | 'file'
+  | 'images'
+  | 'videos'
+  | 'library'
+  | 'explore'
+  | 'usage'
+  | 'subscription'
+  | 'billing'
+  | 'settings'
+  | 'profile';
+
+interface UserWorkspaceProps {
+  user: UserProfile | null;
+  firebaseUid?: string | null;
+  siteName: string;
+  theme: 'dark' | 'light';
+  runtimeConfig?: RuntimeConfigMap;
+  onToggleTheme: () => void;
+  onUserUpdated: (user: UserProfile) => void;
+  onLogout: () => void;
+  onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
+  onOpenLegal?: (doc: LegalDocType) => void;
+  onOpenAdminPortal?: () => void;
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'U';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+export function UserWorkspace({
+  user,
+  firebaseUid = null,
+  siteName,
+  theme,
+  runtimeConfig,
+  onToggleTheme,
+  onUserUpdated,
+  onLogout,
+  onOpenAuth,
+  onOpenLegal,
+  onOpenAdminPortal,
+}: UserWorkspaceProps) {
+  const isGuest = !user;
+  const isAdmin = user?.role === 'admin';
+  const isPremiumUser = isPremiumSubscription(user);
+  const canUseImages = isAdmin || (runtimeConfig?.imageStudioEnabled ?? true);
+  const canUseVideos = isAdmin || (runtimeConfig?.videoStudioEnabled ?? true);
+  const canUseVoice = isAdmin || (runtimeConfig?.voiceChatEnabled ?? true);
+  const canUseFiles = isAdmin || (runtimeConfig?.fileUploadEnabled ?? true);
+  const canUseGuestChat = runtimeConfig?.guestChatEnabled ?? true;
+  const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(null);
+
+  const [section, setSection] = useState<WorkspaceSection>(() => {
+    if (typeof window === 'undefined') return 'chat';
+    const intent = parseAndroidLaunchIntent(window.location.search);
+    if (intent.sharedDraft) return 'chat';
+    return intent.view ?? 'chat';
+  });
+  const [sharedDraft, setSharedDraft] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return parseAndroidLaunchIntent(window.location.search).sharedDraft;
+  });
+  const [models, setModels] = useState<AIModelRecord[]>([]);
+  const [publicPlans, setPublicPlans] = useState<SubscriptionPlanRecord[]>([]);
+  const [publicBdtRate, setPublicBdtRate] = useState<number>(DEFAULT_MANUAL_BDT_RATE);
+  const [publicPromoCampaign, setPublicPromoCampaign] = useState<PromoCampaignConfig | null>(
+    runtimeConfig?.promoCampaign ?? null
+  );
+  const [publicBillingCycle, setPublicBillingCycle] = useState<BillingCycle>('monthly');
+  const [selectedModelId, setSelectedModelId] = useState(
+    user?.defaultModelId || 'mdl-or-free-router'
+  );
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'saved'>('all');
+  const workspaceRootRef = useRef<HTMLDivElement | null>(null);
+
+  const [guestQuota, setGuestQuota] = useState<GuestQuotaState>({
+    used: 0,
+    remaining: GUEST_FREE_CHAT_LIMIT,
+    limit: GUEST_FREE_CHAT_LIMIT,
+    allowed: true,
+  });
+
+  const userId = user?.id ?? null;
+  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-free-router';
+
+  useEffect(() => {
+    if (runtimeConfig?.promoCampaign) {
+      setPublicPromoCampaign(runtimeConfig.promoCampaign);
+    }
+  }, [runtimeConfig?.promoCampaign]);
+
+  const loadModelsAndCatalog = useCallback(async () => {
+    try {
+      const catalog = await api.getPublicCatalog();
+      setPublicPlans(catalog.plans);
+      if (typeof catalog.bdtRate === 'number' && Number.isFinite(catalog.bdtRate)) {
+        setPublicBdtRate(catalog.bdtRate);
+      }
+      if (catalog.runtimeConfig?.promoCampaign) {
+        setPublicPromoCampaign(catalog.runtimeConfig.promoCampaign);
+      }
+      if (userId) {
+        const res = await api.getModels();
+        setModels(res.models);
+        setSelectedModelId((prev) =>
+          res.models.length > 0 && !res.models.some((m) => m.id === prev) ? res.models[0].id : prev
+        );
+      } else {
+        setModels(catalog.models);
+        const guestDefault =
+          catalog.models.find((m) => isChatCapableModel(m))?.id ||
+          catalog.models[0]?.id ||
+          'mdl-or-free-router';
+        setSelectedModelId(guestDefault);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [userId]);
+
+  const loadConversations = useCallback(
+    async (q = '', projId: string | null = activeProjectId) => {
+      if (!userId) {
+        setConversations([]);
+        return;
+      }
+      try {
+        const res = await api.getConversations({
+          q: q || undefined,
+          projectId: projId || undefined,
+        });
+        setConversations(res.conversations);
+      } catch {
+        // ignore
+      }
+    },
+    [userId, activeProjectId]
+  );
+
+  const loadProjects = useCallback(async () => {
+    if (!userId) {
+      setProjects([]);
+      return;
+    }
+    try {
+      const res = await api.getProjects();
+      setProjects(res.projects);
+    } catch {
+      // ignore
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    void loadModelsAndCatalog();
+    void loadConversations();
+    void loadProjects();
+  }, [loadModelsAndCatalog, loadConversations, loadProjects]);
+
+  const searchQueryRef = useRef(searchQuery);
+  const activeProjectIdRef = useRef(activeProjectId);
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+  }, [searchQuery]);
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  // Real-time Firebase Firestore cloud sync for verified Google-authenticated users
+  useEffect(() => {
+    if (!firebaseUid || !userId) return;
+    const unsubProjects = subscribeFirestoreProjects(firebaseUid, (cloudProjects) => {
+      if (cloudProjects.length === 0) return;
+      setProjects((prev) => {
+        const merged = new Map<string, ProjectRecord>();
+        for (const p of prev) merged.set(p.id, p);
+        for (const cp of cloudProjects) {
+          if (!merged.has(cp.id)) merged.set(cp.id, cp);
+        }
+        return Array.from(merged.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      });
+    });
+
+    const unsubConversations = subscribeFirestoreConversations(firebaseUid, (cloudConvs) => {
+      if (cloudConvs.length === 0) return;
+      const activeQ = searchQueryRef.current.trim().toLowerCase();
+      const activeProj = activeProjectIdRef.current;
+      const filteredCloud = cloudConvs.filter((cc) => {
+        if (activeProj && cc.projectId !== activeProj) return false;
+        if (activeQ && !cc.title.toLowerCase().includes(activeQ)) return false;
+        return true;
+      });
+      if (filteredCloud.length === 0) return;
+
+      setConversations((prev) => {
+        const merged = new Map<string, Conversation>();
+        for (const c of prev) merged.set(c.id, c);
+        for (const cc of filteredCloud) {
+          const existing = merged.get(cc.id);
+          if (!existing || cc.updatedAt > existing.updatedAt) {
+            merged.set(cc.id, existing ? { ...existing, ...cc } : cc);
+          }
+        }
+        return Array.from(merged.values()).sort((a, b) => {
+          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+          return b.updatedAt.localeCompare(a.updatedAt);
+        });
+      });
+    });
+
+    return () => {
+      unsubProjects();
+      unsubConversations();
+    };
+  }, [firebaseUid, userId]);
+
+  useEffect(() => {
+    if (!userId) {
+      setSection((prev) =>
+        prev === 'chat' || prev === 'subscription' || prev === 'settings' ? prev : 'chat'
+      );
+      setActiveConversation(null);
+      setActiveProjectId(null);
+      setMessages([]);
+      api
+        .getGuestStatus()
+        .then((quota) => setGuestQuota(quota))
+        .catch(() => {});
+    } else {
+      setSelectedModelId(userDefaultModelId || 'mdl-or-free-router');
+      // Clear ephemeral guest messages so authenticated chats start a fresh persisted conversation
+      setMessages((prev) => (prev.some((m) => m.conversationId === 'guest') ? [] : prev));
+    }
+  }, [userId, userDefaultModelId]);
+
+  // Clean up consumed Android TWA shortcut / Share Target query params from URL
+  useEffect(() => {
+    const intent = parseAndroidLaunchIntent(window.location.search);
+    if (!intent.hasIntent) return;
+    const cleanUrl = stripAndroidLaunchParams(window.location.href);
+    window.history.replaceState({}, '', cleanUrl);
+  }, []);
+
+  // Redirect away from any studio section disabled via Admin kill-switches
+  useEffect(() => {
+    if (section === 'images' && !canUseImages) setSection('chat');
+    else if (section === 'videos' && !canUseVideos) setSection('chat');
+    else if (section === 'file' && !canUseFiles) setSection('chat');
+  }, [section, canUseImages, canUseVideos, canUseFiles]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const timer = setTimeout(() => {
+      void loadConversations(searchQuery, activeProjectId);
+    }, 160);
+    return () => clearTimeout(timer);
+  }, [searchQuery, activeProjectId, loadConversations, userId]);
+
+  // Global UX shortcuts: Escape closes menus/drawers, Cmd/Ctrl+K toggles search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+        setMobileMenuOpen(false);
+        setCreatingProject(false);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!isGuest) {
+          e.preventDefault();
+          setSidebarOpen(true);
+          setSearchOpen((prev) => !prev);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isGuest]);
+
+  // Reset transient sidebar popovers/inputs whenever the mobile drawer closes
+  useEffect(() => {
+    if (!mobileMenuOpen) {
+      setAccountMenuOpen(false);
+    }
+  }, [mobileMenuOpen]);
+
+  // Synchronously dismiss soft keyboard inside user gesture before opening mobile sidebar
+  const openMobileMenu = useCallback(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setMobileMenuOpen(true);
+  }, []);
+
+  const openConversation = async (convId: string) => {
+    if (!user) return;
+    try {
+      const res = await api.getConversation(convId);
+      setActiveConversation(res.conversation);
+      setMessages(res.messages);
+      setSelectedModelId(res.conversation.modelId);
+      setSection(res.conversation.mode as WorkspaceSection);
+      setMobileMenuOpen(false);
+    } catch {
+      // Fallback to Firestore cloud conversation if synced from another session
+      const cloudConv = conversations.find((c) => c.id === convId);
+      if (firebaseUid && cloudConv) {
+        setActiveConversation(cloudConv);
+        setSelectedModelId(cloudConv.modelId);
+        setSection(cloudConv.mode as WorkspaceSection);
+        setMobileMenuOpen(false);
+        const unsub = subscribeFirestoreMessages(firebaseUid, convId, (cloudMsgs) => {
+          setMessages(cloudMsgs);
+          unsub();
+        });
+      }
+    }
+  };
+
+  const handleNewChat = (mode: WorkspaceMode = 'chat', keepProject = false) => {
+    setActiveConversation(null);
+    setMessages([]);
+    if (!keepProject) {
+      setActiveProjectId(null);
+    }
+    setSection(mode);
+    setMobileMenuOpen(false);
+  };
+
+  const handleConversationSynced = async (conversationId: string, newCreditsBalance?: number) => {
+    if (!user) return;
+    if (typeof newCreditsBalance === 'number') {
+      onUserUpdated({ ...user, creditsBalance: newCreditsBalance });
+    }
+    await loadConversations(searchQuery, activeProjectId);
+    await loadProjects();
+    try {
+      const res = await api.getConversation(conversationId);
+      setActiveConversation(res.conversation);
+      setMessages(res.messages);
+      if (firebaseUid) {
+        void saveFirestoreMessages(firebaseUid, res.conversation, res.messages).catch(() => {});
+        const lastAssistant = [...res.messages].reverse().find((m) => m.role === 'assistant');
+        if (lastAssistant) {
+          void saveFirestoreUsageLog(firebaseUid, {
+            id: `log-${lastAssistant.id}`,
+            modelId: lastAssistant.modelId || res.conversation.modelId,
+            mode: res.conversation.mode,
+            inputTokens: lastAssistant.inputTokens || 0,
+            outputTokens: lastAssistant.outputTokens || 0,
+            creditsCharged: lastAssistant.creditsCharged || 0,
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRenameSubmit = async (id: string) => {
+    const trimmed = renameDraft.trim();
+    setRenamingId(null);
+    if (!trimmed) return;
+    try {
+      const res = await api.updateConversation(id, { title: trimmed });
+      await loadConversations(searchQuery, activeProjectId);
+      if (activeConversation?.id === id) {
+        setActiveConversation((prev) => (prev ? { ...prev, title: trimmed } : null));
+      }
+      if (firebaseUid && res.conversation) {
+        void upsertFirestoreConversation(firebaseUid, res.conversation).catch(() => {});
+      }
+    } catch {
+      // Handled globally if 401; ignore transient mutation error
+    }
+  };
+
+  const handleToggleSave = async (conv: Conversation) => {
+    try {
+      const updated = await api.updateConversation(conv.id, { isSaved: !conv.isSaved });
+      await loadConversations(searchQuery, activeProjectId);
+      if (activeConversation?.id === conv.id) {
+        setActiveConversation(updated.conversation);
+      }
+      if (firebaseUid && updated.conversation) {
+        void upsertFirestoreConversation(firebaseUid, updated.conversation).catch(() => {});
+      }
+    } catch {
+      // Handled globally if 401
+    }
+  };
+
+  const handleTogglePin = async (conv: Conversation) => {
+    try {
+      const updated = await api.updateConversation(conv.id, { isPinned: !conv.isPinned });
+      await loadConversations(searchQuery, activeProjectId);
+      if (activeConversation?.id === conv.id) {
+        setActiveConversation(updated.conversation);
+      }
+      if (firebaseUid && updated.conversation) {
+        void upsertFirestoreConversation(firebaseUid, updated.conversation).catch(() => {});
+      }
+    } catch {
+      // Handled globally if 401
+    }
+  };
+
+  const handleDeleteConversation = async (id: string) => {
+    try {
+      await api.deleteConversation(id);
+      if (activeConversation?.id === id) {
+        setActiveConversation(null);
+        setMessages([]);
+      }
+      if (firebaseUid) {
+        void deleteFirestoreConversation(firebaseUid, id).catch(() => {});
+      }
+      await loadConversations(searchQuery, activeProjectId);
+      await loadProjects();
+    } catch {
+      // Handled globally if 401
+    }
+  };
+
+  const handleCreateProject = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newProjectName.trim();
+    if (!trimmed) return;
+    if (!user) {
+      onOpenAuth('login', 'Log in to create Projects and organize your chats.');
+      return;
+    }
+    try {
+      const res = await api.createProject({ name: trimmed });
+      if (firebaseUid) {
+        void upsertFirestoreProject(firebaseUid, res.project).catch(() => {});
+      }
+      setNewProjectName('');
+      setCreatingProject(false);
+      await loadProjects();
+      setActiveProjectId(res.project.id);
+      handleNewChat('chat', true);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    try {
+      await api.deleteProject(id);
+      if (firebaseUid) {
+        void deleteFirestoreProject(firebaseUid, id).catch(() => {});
+      }
+      if (activeProjectId === id) {
+        setActiveProjectId(null);
+      }
+      await loadProjects();
+      await loadConversations(searchQuery, activeProjectId === id ? null : activeProjectId);
+    } catch {
+      // Handled globally if 401
+    }
+  };
+
+  const handleSelectNav = (target: WorkspaceSection) => {
+    if (isGuest && target !== 'chat' && target !== 'settings' && target !== 'subscription') {
+      const featureLabels: Partial<Record<WorkspaceSection, string>> = {
+        images: 'Image Generation Studio',
+        videos: 'Video Generation Studio',
+        library: 'Conversation Library',
+        writing: 'AI Writing mode',
+        coding: 'AI Coding mode',
+        file: 'File Assistant',
+        explore: 'Explore Models & Studios',
+        subscription: 'Plans & Pricing',
+        settings: 'Settings',
+        usage: 'Usage & Credits',
+        billing: 'Billing History',
+        profile: 'Profile',
+      };
+      const featureName = featureLabels[target] || 'this feature';
+      const limitNum = runtimeConfig?.guestChatLimit ?? GUEST_FREE_CHAT_LIMIT;
+      onOpenAuth(
+        'login',
+        canUseGuestChat
+          ? `Log in or sign up for free to use ${featureName}. Guests can try up to ${limitNum} free chats without an account.`
+          : `Log in or sign up for free to use ${featureName}.`
+      );
+      setMobileMenuOpen(false);
+      return;
+    }
+
+    if (target === 'images' && !canUseImages) return;
+    if (target === 'videos' && !canUseVideos) return;
+    if (target === 'file' && !canUseFiles) return;
+
+    if (target === 'chat' || target === 'writing' || target === 'coding' || target === 'file') {
+      if (activeConversation && activeConversation.mode !== target) {
+        setActiveConversation(null);
+        setMessages([]);
+      }
+    }
+    setSection(target);
+    setAccountMenuOpen(false);
+    setMobileMenuOpen(false);
+  };
+
+  const isChatMode =
+    section === 'chat' || section === 'writing' || section === 'coding' || section === 'file';
+
+  const pinnedConversations = conversations.filter((c) => c.isPinned);
+  const recentConversations = conversations.filter((c) => !c.isPinned);
+  const savedConversations = conversations.filter((c) => c.isSaved);
+  const activeProject = projects.find((p) => p.id === activeProjectId) || null;
+
+  const renderConversationRow = (conv: Conversation, showBubbleIcon = false) => {
+    const isSelected = activeConversation?.id === conv.id && isChatMode;
+    return (
+      <div
+        key={conv.id}
+        className={`group flex items-center gap-1 rounded-xl px-3 min-h-[40px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] leading-snug transition-colors ${
+          isSelected
+            ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+            : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+        }`}
+      >
+        {renamingId === conv.id ? (
+          <input
+            type="text"
+            autoFocus
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onBlur={() => void handleRenameSubmit(conv.id)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleRenameSubmit(conv.id);
+              if (e.key === 'Escape') setRenamingId(null);
+            }}
+            aria-label="Rename conversation title"
+            className="flex-1 min-w-0 bg-white dark:bg-[#171717] border border-[#0D0D0D] dark:border-white rounded-lg px-2 py-1 text-[16px] sm:text-xs"
+          />
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => void openConversation(conv.id)}
+              className="flex-1 min-w-0 flex items-center gap-3 text-left py-0.5"
+            >
+              {showBubbleIcon && (
+                <MessageCircle className="w-[17px] h-[17px] shrink-0 text-[#0D0D0D] dark:text-[#ECECEC] stroke-[1.8]" />
+              )}
+              <span className="truncate">{conv.title}</span>
+            </button>
+            <div
+              className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
+                isSelected
+                  ? 'opacity-100'
+                  : 'opacity-40 active:opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => void handleTogglePin(conv)}
+                aria-label={conv.isPinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
+              >
+                {conv.isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingId(conv.id);
+                  setRenameDraft(conv.title);
+                }}
+                aria-label={`Rename ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteConversation(conv.id)}
+                aria-label={`Delete ${conv.title}`}
+                className="p-1.5 rounded-lg text-[#737373] hover:text-red-500"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const sidebarNavButton = (
+    id: string,
+    label: string,
+    Icon: typeof SquarePen,
+    onClick: () => void,
+    active = false,
+    locked = false
+  ) => (
+    <button
+      key={id}
+      type="button"
+      onClick={onClick}
+      className={`w-full min-h-[42px] lg:min-h-[38px] flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[14.5px] lg:text-[14px] leading-snug transition-all duration-150 active:scale-[0.985] whitespace-nowrap ${
+        active
+          ? 'bg-[#F2F2F2] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+          : locked
+          ? 'text-[#6B6B6B] dark:text-[#8E8E93] hover:bg-[#F2F2F2] dark:hover:bg-[#262626]'
+          : 'text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#262626]'
+      }`}
+    >
+      <span className="flex items-center gap-3.5 min-w-0">
+        <Icon
+          className={`w-[18px] h-[18px] shrink-0 stroke-[1.8] ${
+            locked
+              ? 'text-[#8E8E93] dark:text-[#71717A]'
+              : 'text-[#0D0D0D] dark:text-[#ECECEC]'
+          }`}
+        />
+        <span className="truncate">{label}</span>
+      </span>
+      {locked && <Lock className="w-3.5 h-3.5 shrink-0 text-[#A1A1AA] dark:text-[#71717A]" aria-hidden="true" />}
+    </button>
+  );
+
+  const isFreshNewChatActive = section === 'chat' && !activeConversation && !activeProjectId;
+
+  const sidebarContent = isGuest ? (
+    /* Pre-Login Clean Minimal Drawer / Sidebar */
+    <div className="flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
+      <div className="px-4 pt-[max(0.75rem,env(safe-area-inset-top))] lg:pt-2.5 pb-2 flex items-center justify-between gap-2 border-b border-[#EFEFEF] dark:border-[#262626] shrink-0">
+        <button
+          type="button"
+          onClick={() => handleNewChat('chat')}
+          className="flex-1 min-h-[40px] flex items-center gap-2.5 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
+        >
+          <img
+            src="/pwa-192x192.png"
+            alt={siteName}
+            referrerPolicy="no-referrer"
+            className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+          />
+          <span>New chat</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Collapse sidebar"
+          className="hidden lg:inline-flex w-8 h-8 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors shrink-0"
+        >
+          <PanelLeft className="w-[17px] h-[17px]" />
+        </button>
+      </div>
+
+      <nav
+        aria-label="Guest navigation"
+        data-testid="sidebar-scroll-container"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 py-2.5 space-y-0.5"
+      >
+        {onOpenLegal && (
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onOpenLegal('terms');
+            }}
+            className="w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
+          >
+            Terms
+          </button>
+        )}
+        {onOpenLegal && (
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onOpenLegal('privacy');
+            }}
+            className="w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626] transition-colors"
+          >
+            Privacy
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => handleSelectNav('settings')}
+          className={`w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] transition-colors ${
+            section === 'settings'
+              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+              : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
+          }`}
+        >
+          Settings
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSelectNav('subscription')}
+          className={`w-full min-h-[40px] px-3 rounded-xl text-left text-[14px] transition-colors ${
+            section === 'subscription'
+              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+              : 'text-[#3D3D3D] dark:text-[#D4D4D8] hover:bg-[#F4F4F4] dark:hover:bg-[#262626]'
+          }`}
+        >
+          Plans &amp; pricing
+        </button>
+      </nav>
+
+      {/* Bottom Sticky Pre-Login CTA Block */}
+      <div className="px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-3 shrink-0">
+        <p className="text-[13px] leading-[1.45] text-[#5C5C5C] dark:text-[#A1A1AA]">
+          Save your chat history, share chats, and personalize your experience.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setMobileMenuOpen(false);
+            onOpenAuth('login');
+          }}
+          className="w-full h-11 px-4 rounded-full bg-[#0D0D0D] hover:bg-[#242424] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-[#E5E5E5] text-[14px] font-semibold text-white active:scale-[0.985] transition-all"
+        >
+          Log in or sign up
+        </button>
+        <PWAInstallButton siteName={siteName} />
+      </div>
+    </div>
+  ) : (
+    /* Post-Login Clean Drawer / Sidebar matching ChatGPT mobile proportions */
+    <div className="relative flex flex-col h-full bg-white lg:bg-[#F9F9F9] dark:bg-[#171717] lg:border-r lg:border-[#EBEBEB] lg:dark:border-[#262626] text-[#0D0D0D] dark:text-[#ECECEC]">
+      {/* Top Sidebar Bar: Brand + Floating Circular Search + Desktop Collapse */}
+      <div className="pt-[env(safe-area-inset-top)] lg:pt-0 shrink-0">
+        <div className="h-[58px] px-4 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => handleNewChat('chat')}
+            className="inline-flex items-center gap-2 font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
+          >
+            <img
+              src="/pwa-192x192.png"
+              alt={siteName}
+              referrerPolicy="no-referrer"
+              className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+            />
+            <span className="truncate">{siteName}</span>
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen((prev) => !prev)}
+              aria-label="Search chats"
+              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full inline-flex items-center justify-center transition-all active:scale-95 ${
+                searchOpen
+                  ? 'bg-[#EFEFEF] dark:bg-[#2E2E2E] text-[#0D0D0D] dark:text-white'
+                  : 'bg-white dark:bg-[#252525] border border-black/[0.05] dark:border-white/[0.08] shadow-[0_2px_8px_rgba(0,0,0,0.06)] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#303030]'
+              }`}
+            >
+              <Search className="w-[18px] h-[18px] stroke-[2]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Collapse sidebar"
+              className="hidden lg:inline-flex w-8 h-8 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#A1A1AA] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+            >
+              <PanelLeft className="w-[17px] h-[17px]" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Expandable Search Input */}
+      {searchOpen && (
+        <div className="px-3.5 pb-2.5 shrink-0">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <label htmlFor="search-conversations" className="sr-only">
+              Search Conversations
+            </label>
+            <input
+              id="search-conversations"
+              type="search"
+              autoFocus
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search chats..."
+              className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Scrollable Navigation + Projects + Pinned + Chats */}
+      <div
+        data-testid="sidebar-scroll-container"
+        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-24"
+      >
+        <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
+          {canUseImages &&
+            sidebarNavButton(
+              'images',
+              'Images',
+              ImageIcon,
+              () => handleSelectNav('images'),
+              section === 'images',
+              false
+            )}
+          {canUseVideos &&
+            sidebarNavButton(
+              'videos',
+              'Videos',
+              Clapperboard,
+              () => handleSelectNav('videos'),
+              section === 'videos',
+              false
+            )}
+          {sidebarNavButton(
+            'library',
+            'Library',
+            Library,
+            () => handleSelectNav('library'),
+            section === 'library',
+            false
+          )}
+          {sidebarNavButton(
+            'writing',
+            'AI Writing',
+            PenTool,
+            () => handleSelectNav('writing'),
+            section === 'writing',
+            false
+          )}
+          {sidebarNavButton(
+            'coding',
+            'AI Coding',
+            Code2,
+            () => handleSelectNav('coding'),
+            section === 'coding',
+            false
+          )}
+          {canUseFiles &&
+            sidebarNavButton(
+              'file',
+              'File Assistant',
+              FileText,
+              () => handleSelectNav('file'),
+              section === 'file',
+              false
+            )}
+          {sidebarNavButton(
+            'explore',
+            'Explore',
+            LayoutGrid,
+            () => handleSelectNav('explore'),
+            section === 'explore',
+            false
+          )}
+        </nav>
+
+        {/* Projects Section */}
+        <div className="mt-4">
+          <div className="px-3 pb-1 flex items-center justify-between">
+            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
+              Projects
+            </span>
+            <button
+              type="button"
+              onClick={() => setCreatingProject((prev) => !prev)}
+              aria-label="New project"
+              className="p-1 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {creatingProject && (
+            <form onSubmit={handleCreateProject} className="px-2 pb-2">
+              <input
+                type="text"
+                autoFocus
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setCreatingProject(false);
+                    setNewProjectName('');
+                  }
+                }}
+                placeholder="Project name..."
+                aria-label="New project name"
+                className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
+              />
+            </form>
+          )}
+
+          {projects.length > 0 ? (
+            <div className="space-y-0.5">
+              {projects.map((proj) => {
+                const isSelected = activeProjectId === proj.id;
+                return (
+                  <div
+                    key={proj.id}
+                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
+                      isSelected
+                        ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+                        : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextId = isSelected ? null : proj.id;
+                        setActiveProjectId(nextId);
+                        if (nextId) {
+                          setActiveConversation(null);
+                          setMessages([]);
+                          setSection('chat');
+                        }
+                        setMobileMenuOpen(false);
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                    >
+                      <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
+                      <span className="truncate">{proj.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteProject(proj.id)}
+                      aria-label={`Delete project ${proj.name}`}
+                      className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCreatingProject(true)}
+              className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
+            >
+              <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
+              <span>New project</span>
+            </button>
+          )}
+        </div>
+
+        {/* Pinned Section with chat-bubble icons matching reference */}
+        {pinnedConversations.length > 0 && (
+          <div className="mt-5">
+            <p className="px-3 pb-1 text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
+              Pinned
+            </p>
+            <div className="space-y-0.5">
+              {pinnedConversations.map((conv) => renderConversationRow(conv, true))}
+            </div>
+          </div>
+        )}
+
+        {/* Chats Section matching reference */}
+        <div className="mt-5">
+          <div className="px-3 pb-1 flex items-center justify-between">
+            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
+              {activeProject ? `Chats in ${activeProject.name}` : 'Chats'}
+            </span>
+            {activeProject && (
+              <button
+                type="button"
+                onClick={() => setActiveProjectId(null)}
+                className="text-[11px] font-medium text-[#2563EB] dark:text-[#7AB3FF] hover:underline"
+              >
+                All
+              </button>
+            )}
+          </div>
+
+          {recentConversations.length > 0 ? (
+            <div className="space-y-0.5">
+              {recentConversations.map((conv) => renderConversationRow(conv, false))}
+            </div>
+          ) : (
+            <p className="px-3 py-1 text-xs text-[#8E8E93]">No recent chats yet</p>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Floating Bar: soft bottom fade + matched-height compact Royal-Blue Chat Pill & Circular Avatar */}
+      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pt-10 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
+        <div className="pointer-events-auto relative flex items-center justify-between gap-2.5">
+          {/* Upward Account Popover Menu */}
+          <AnimatePresence>
+            {accountMenuOpen && (
+              <motion.div
+                key="account-popover"
+                variants={popoverVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="absolute bottom-full left-0 right-0 mb-3 max-h-[min(70vh,calc(var(--app-height,100dvh)-6.5rem))] overflow-y-auto zelora-no-scrollbar scroll-smooth rounded-2xl border border-[#E5E5E5] dark:border-[#343434] bg-white dark:bg-[#262626] shadow-2xl p-1.5 z-30 space-y-0.5 origin-bottom"
+              >
+                <div className="px-3 py-2 border-b border-[#EFEFEF] dark:border-[#343434] mb-1">
+                  <p className="text-[13px] font-semibold text-[#0D0D0D] dark:text-white truncate">
+                    {user.name}
+                  </p>
+                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate">
+                    {user.planName} · {user.creditsBalance.toLocaleString()} credits
+                  </p>
+                </div>
+                {!isPremiumUser && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectNav('subscription')}
+                    className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-[#2563EB] dark:text-[#7AB3FF] hover:bg-[#EBF3FF]/70 dark:hover:bg-[#1E314F]/50 transition-colors"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>Upgrade to Plus</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleSelectNav('usage')}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  <BarChart3 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
+                  <span>Usage &amp; Credits</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectNav('subscription')}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  <CreditCard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
+                  <span>My Subscription</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectNav('billing')}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  <Receipt className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
+                  <span>Billing History</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectNav('settings')}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  <Settings className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
+                  <span>Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectNav('profile')}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  <UserIcon className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
+                  <span>Profile</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleTheme();
+                    setAccountMenuOpen(false);
+                  }}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                >
+                  {theme === 'dark' ? (
+                    <Sun className="w-4 h-4 text-[#A1A1AA]" />
+                  ) : (
+                    <Moon className="w-4 h-4 text-[#5C5C5C]" />
+                  )}
+                  <span>Switch to {theme === 'dark' ? 'Light' : 'Dark'} mode</span>
+                </button>
+                <div className="px-1 pt-0.5">
+                  <PWAInstallButton siteName={siteName} />
+                </div>
+                {user.role === 'admin' && onOpenAdminPortal && (
+                  <>
+                    <div className="my-1 border-t border-[#EBEBEB] dark:border-[#3A3A3A]" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setMobileMenuOpen(false);
+                        onOpenAdminPortal();
+                      }}
+                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-[#2563EB]" />
+                      <span>Admin Console</span>
+                    </button>
+                  </>
+                )}
+                <div className="my-1 border-t border-[#EBEBEB] dark:border-[#3A3A3A]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    onLogout();
+                  }}
+                  className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Log out</span>
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Left: Compact Electric Royal Blue Floating "Chat" Pill (height matched 1:1 with Profile icon) */}
+          <button
+            type="button"
+            data-testid="sidebar-chat-cta"
+            onClick={() => handleNewChat('chat')}
+            aria-label="New chat"
+            className={`h-[44px] lg:h-[42px] px-4 rounded-full inline-flex items-center justify-center gap-2 text-[14px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] shadow-[0_4px_14px_rgba(37,99,235,0.32)] active:scale-[0.97] transition-all shrink-0 whitespace-nowrap ${
+              isFreshNewChatActive ? 'ring-2 ring-[#2563EB]/25' : ''
+            }`}
+          >
+            <SquarePen className="w-[16px] h-[16px] stroke-[2.1] shrink-0" />
+            <span>Chat</span>
+          </button>
+
+          {/* Right: Floating Circular User Initials Avatar (height matched 1:1 with Chat button) */}
+          <button
+            type="button"
+            data-testid="sidebar-profile-btn"
+            onClick={() => {
+              if (!accountMenuOpen && document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              setAccountMenuOpen((prev) => !prev);
+            }}
+            aria-label={`Account menu for ${user.name}`}
+            aria-expanded={accountMenuOpen}
+            className="w-[44px] h-[44px] lg:w-[42px] lg:h-[42px] rounded-full bg-white dark:bg-[#262626] border border-black/[0.06] dark:border-white/[0.1] shadow-[0_3px_12px_rgba(0,0,0,0.09)] inline-flex items-center justify-center active:scale-95 transition-transform shrink-0"
+          >
+            <span className="w-[34px] h-[34px] lg:w-[32px] lg:h-[32px] rounded-full bg-[#10A37F] text-white text-[12px] font-semibold tracking-tight flex items-center justify-center">
+              {getInitials(user.name)}
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // Clean unified header for secondary views (Images, Videos, Library, Explore, Plans, Settings)
+  const secondaryHeader = (title: string) => (
+    <div className="shrink-0 h-[54px] sm:h-[56px] px-3 sm:px-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-white dark:bg-[#212121] flex items-center justify-between gap-3">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <button
+          type="button"
+          onClick={openMobileMenu}
+          aria-label="Open navigation menu"
+          className="lg:hidden w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] active:scale-95 transition-all shrink-0"
+        >
+          <svg
+            className="w-[17px] h-[17px]"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <line x1="3.5" y1="7" x2="16.5" y2="7" />
+            <line x1="3.5" y1="13" x2="11.5" y2="13" />
+          </svg>
+        </button>
+        {!sidebarOpen && (
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            aria-label="Expand sidebar"
+            className="hidden lg:inline-flex w-9 h-9 rounded-full items-center justify-center text-[#5C5C5C] dark:text-[#B4B4B4] hover:bg-[#F4F4F4] dark:hover:bg-[#2F2F2F] shrink-0"
+          >
+            <PanelLeft className="w-[18px] h-[18px]" />
+          </button>
+        )}
+        <span className="font-display text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-white truncate">
+          {title}
+        </span>
+      </div>
+      {isGuest ? (
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenAuth('login')}
+            className="h-9 px-4 rounded-full text-[13.5px] font-medium bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] whitespace-nowrap"
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenAuth('register')}
+            className="hidden sm:inline-flex h-9 px-3.5 items-center rounded-full text-[13.5px] font-medium border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white whitespace-nowrap"
+          >
+            Sign up for free
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => handleNewChat('chat')}
+          aria-label="New chat"
+          title="New chat"
+          className="w-9 h-9 rounded-full bg-white dark:bg-[#2B2B2B] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_6px_rgba(0,0,0,0.08)] inline-flex items-center justify-center text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F7F7F7] dark:hover:bg-[#353535] active:scale-95 transition-all shrink-0"
+        >
+          <SquarePen className="w-[17px] h-[17px] stroke-[1.9]" />
+        </button>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      ref={workspaceRootRef}
+      className="h-full w-full max-w-full pt-[env(safe-area-inset-top)] flex overflow-hidden bg-white dark:bg-[#212121] text-[#0D0D0D] dark:text-[#ECECEC]"
+    >
+      {/* Collapsible Desktop Sidebar with smooth GPU-accelerated slide transition */}
+      <AnimatePresence initial={false}>
+        {sidebarOpen && (
+          <motion.aside
+            key="desktop-sidebar"
+            initial={{ opacity: 0, x: -16 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -16 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="hidden lg:block w-[232px] shrink-0 h-full will-change-transform"
+          >
+            {sidebarContent}
+          </motion.aside>
+        )}
+      </AnimatePresence>
+
+      {/* Mobile Swipeable Drawer: slide right anywhere on canvas to open, slide left to close */}
+      <MobileSwipeDrawer
+        open={mobileMenuOpen}
+        onOpenChange={setMobileMenuOpen}
+        containerRef={workspaceRootRef}
+      >
+        {sidebarContent}
+      </MobileSwipeDrawer>
+
+      {/* Main Content Area with smooth 0.3s open & close page transitions */}
+      <div className="flex-1 flex flex-col min-w-0 max-w-full h-full overflow-hidden">
+        {isAdmin && runtimeConfig?.maintenanceMode && (
+          <div className="shrink-0 px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Wrench className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate font-medium">
+                Maintenance mode is active — standard users see the maintenance screen.
+              </span>
+            </div>
+            {onOpenAdminPortal && (
+              <button
+                type="button"
+                onClick={onOpenAdminPortal}
+                className="shrink-0 underline font-semibold hover:opacity-80"
+              >
+                Manage in Admin Console
+              </button>
+            )}
+          </div>
+        )}
+
+        {runtimeConfig?.announcementEnabled &&
+          runtimeConfig.announcementText.trim() &&
+          dismissedAnnouncement !== runtimeConfig.announcementText && (
+            <div
+              role="status"
+              className="shrink-0 px-4 py-2 bg-[#4F6BFF]/10 dark:bg-[#4F6BFF]/15 border-b border-[#4F6BFF]/20 text-[#1F2A56] dark:text-[#DCE4FF] text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Megaphone className="w-3.5 h-3.5 shrink-0 text-[#4F6BFF]" />
+                <span className="truncate">{runtimeConfig.announcementText}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedAnnouncement(runtimeConfig.announcementText)}
+                aria-label="Dismiss announcement"
+                className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+        <main className="flex-1 min-h-0 min-w-0 w-full max-w-full flex flex-col overflow-hidden">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={section}
+              variants={pageRouteVariants}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="flex-1 min-h-0 min-w-0 w-full max-w-full flex flex-col overflow-hidden"
+            >
+              {isChatMode && (
+                <ChatInterface
+                  user={user}
+                  siteName={siteName}
+                  mode={section}
+                  models={models}
+                  selectedModelId={selectedModelId}
+                  onSelectModel={setSelectedModelId}
+                  conversation={activeConversation}
+                  messages={messages}
+                  onMessagesChange={setMessages}
+                  onConversationSynced={handleConversationSynced}
+                  onToggleSaveConversation={handleToggleSave}
+                  onOpenUpgrade={() => setSection('subscription')}
+                  onNewChat={() => handleNewChat(section)}
+                  isPremiumUser={isPremiumUser}
+                  guestQuota={guestQuota}
+                  onGuestQuotaChange={setGuestQuota}
+                  onOpenAuth={onOpenAuth}
+                  sidebarOpen={sidebarOpen}
+                  onOpenSidebar={() => setSidebarOpen(true)}
+                  onOpenMobileMenu={openMobileMenu}
+                  activeProjectId={activeProjectId}
+                  activeProjectName={activeProject?.name ?? null}
+                  onNavigateSection={(target) => handleSelectNav(target)}
+                  voiceChatEnabled={canUseVoice}
+                  fileUploadEnabled={canUseFiles}
+                  imageStudioEnabled={canUseImages}
+                  videoStudioEnabled={canUseVideos}
+                  guestChatEnabled={canUseGuestChat}
+                  providerFamilyVisibility={runtimeConfig?.providerFamilyVisibility}
+                  initialDraft={sharedDraft}
+                  onInitialDraftConsumed={() => setSharedDraft(null)}
+                />
+              )}
+
+          {section === 'images' && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('Images')}
+              <div className="flex-1 min-h-0">
+                <ImageStudio
+                  user={user}
+                  models={models}
+                  onCreditsUpdated={(bal) =>
+                    user && onUserUpdated({ ...user, creditsBalance: bal })
+                  }
+                  onOpenUpgrade={() => setSection('subscription')}
+                  onOpenAuth={onOpenAuth}
+                />
+              </div>
+            </div>
+          )}
+
+          {section === 'videos' && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('Videos')}
+              <div className="flex-1 min-h-0">
+                <VideoStudio
+                  user={user}
+                  models={models}
+                  onCreditsUpdated={(bal) =>
+                    user && onUserUpdated({ ...user, creditsBalance: bal })
+                  }
+                  onOpenUpgrade={() => setSection('subscription')}
+                  onOpenAuth={onOpenAuth}
+                />
+              </div>
+            </div>
+          )}
+
+          {section === 'library' && user && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('Library')}
+              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-8">
+                <div className="max-w-4xl mx-auto">
+                  <div className="pb-5 border-b border-[#EBEBEB] dark:border-[#2E2E2E] flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
+                        Conversation Library
+                      </h1>
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
+                        Browse, pin, bookmark, or resume past threads across all models.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="flex items-center p-1 rounded-full bg-[#F4F4F4] dark:bg-[#171717]">
+                        <button
+                          type="button"
+                          onClick={() => setLibraryFilter('all')}
+                          className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                            libraryFilter === 'all'
+                              ? 'bg-white dark:bg-[#2F2F2F] text-[#0D0D0D] dark:text-white shadow-xs'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          All ({conversations.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLibraryFilter('saved')}
+                          className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                            libraryFilter === 'saved'
+                              ? 'bg-white dark:bg-[#2F2F2F] text-[#0D0D0D] dark:text-white shadow-xs'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          Saved ({savedConversations.length})
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleNewChat('chat')}
+                        className="px-4 py-2 rounded-full text-xs font-semibold text-white bg-[#0D0D0D] hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] whitespace-nowrap shrink-0"
+                      >
+                        New chat
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-6 space-y-2.5">
+                    {(libraryFilter === 'saved' ? savedConversations : conversations).length ===
+                    0 ? (
+                      <div className="rounded-3xl border border-[#EBEBEB] dark:border-[#303030] bg-[#FAFAFA] dark:bg-[#1A1A1A] p-10 text-center text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                        {libraryFilter === 'saved'
+                          ? 'No saved conversations yet. Click Save inside any chat thread to bookmark it here.'
+                          : 'No conversations found.'}
+                      </div>
+                    ) : (
+                      (libraryFilter === 'saved' ? savedConversations : conversations).map((c) => (
+                        <div
+                          key={c.id}
+                          className="rounded-2xl border border-[#EBEBEB] dark:border-[#303030] bg-white dark:bg-[#1B1B1B] px-5 py-4 flex items-center justify-between gap-4"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void openConversation(c.id)}
+                            className="text-left min-w-0 flex-1"
+                          >
+                            <p className="font-medium text-sm text-[#0D0D0D] dark:text-white truncate">
+                              {c.title}
+                            </p>
+                            <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] font-mono tabular-nums">
+                              {c.mode} · {c.messageCount ?? 0} messages · Updated{' '}
+                              {new Date(c.updatedAt).toLocaleString()}
+                            </p>
+                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePin(c)}
+                              aria-label={c.isPinned ? `Unpin ${c.title}` : `Pin ${c.title}`}
+                              className={`p-2 rounded-lg border text-xs transition-colors ${
+                                c.isPinned
+                                  ? 'border-[#0D0D0D] dark:border-white text-[#0D0D0D] dark:text-white'
+                                  : 'border-[#E5E5E5] dark:border-[#383838] text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white'
+                              }`}
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleSave(c)}
+                              aria-label={c.isSaved ? `Unsave ${c.title}` : `Save ${c.title}`}
+                              className={`p-2 rounded-lg border text-xs transition-colors ${
+                                c.isSaved
+                                  ? 'border-[#0D0D0D] dark:border-white text-[#0D0D0D] dark:text-white'
+                                  : 'border-[#E5E5E5] dark:border-[#383838] text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white'
+                              }`}
+                            >
+                              <Bookmark className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteConversation(c.id)}
+                              aria-label={`Delete ${c.title}`}
+                              className="p-2 rounded-lg border border-[#E5E5E5] dark:border-[#383838] text-[#737373] hover:text-red-500 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'explore' && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('Explore Models & Studios')}
+              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-8">
+                <div className="max-w-5xl mx-auto space-y-8">
+                  <div className="flex flex-wrap items-end justify-between gap-4">
+                    <div>
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
+                        Explore {siteName} Models &amp; Studios
+                      </h1>
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
+                        Jump directly into chat, image synthesis, video rendering, or switch frontier AI models.
+                      </p>
+                    </div>
+                    {!isPremiumUser && (
+                      <button
+                        type="button"
+                        onClick={() => setSection('subscription')}
+                        className="px-4 py-2 rounded-full border border-[#DCDCDC] dark:border-[#3A3A3A] text-xs font-medium hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A]"
+                      >
+                        View Plans &amp; Pricing
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Quick Studio Launchers */}
+                  {(canUseImages || canUseVideos) && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {canUseImages && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('images')}
+                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                        >
+                          <ImageIcon className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
+                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                            Image Generation Studio
+                          </h2>
+                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                            Generate illustrations, editorial shots, and product visuals across 5 aspect ratios.
+                          </p>
+                        </button>
+                      )}
+
+                      {canUseVideos && (
+                        <button
+                          type="button"
+                          onClick={() => setSection('videos')}
+                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                        >
+                          <Clapperboard className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
+                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                            Video Generation Studio
+                          </h2>
+                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                            Render text-to-video scenes, animate reference images, and extend generated clips up to 15s.
+                          </p>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Model Directory */}
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white mb-4">
+                      Available AI Models ({models.length})
+                    </h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {models.map((m) => (
+                        <div
+                          key={m.id}
+                          className="zelora-interactive-card rounded-2xl border border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#1B1B1B] hover:border-[#CFCFCF] dark:hover:border-[#4A4A4A] hover:shadow-sm p-5 flex flex-col justify-between gap-4"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                {m.providerName}
+                              </span>
+                              <span className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA]">
+                                {m.creditCostBase} cr
+                              </span>
+                            </div>
+                            <h3 className="mt-1.5 font-display text-base font-semibold text-[#0D0D0D] dark:text-white">
+                              {m.displayName}
+                            </h3>
+                            <p className="mt-1.5 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                              {m.description}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (m.capabilities.includes('video')) {
+                                setSection('videos');
+                              } else if (m.capabilities.includes('image')) {
+                                setSection('images');
+                              } else {
+                                setSelectedModelId(m.id);
+                                handleNewChat('chat');
+                              }
+                            }}
+                            className="w-full py-2 px-3 rounded-full border border-[#DCDCDC] dark:border-[#3A3A3A] text-xs font-medium text-[#0D0D0D] dark:text-white hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
+                          >
+                            {m.capabilities.includes('video')
+                              ? 'Open Video Studio'
+                              : m.capabilities.includes('image')
+                              ? 'Open Image Studio'
+                              : 'Start chat'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'usage' && user && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {secondaryHeader('Usage & Credits')}
+              <div className="flex-1 min-h-0">
+                <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
+              </div>
+            </div>
+          )}
+
+          {(section === 'subscription' || section === 'billing') &&
+            (user ? (
+              <div className="flex-1 min-h-0 flex flex-col">
+                {secondaryHeader(section === 'billing' ? 'Billing History' : 'Plans & Subscription')}
+                <div className="flex-1 min-h-0">
+                  <SubscriptionBillingView
+                    mode={section}
+                    user={user}
+                    onUserUpdated={onUserUpdated}
+                  />
+                </div>
+              </div>
+            ) : (() => {
+              const activePromo = publicPromoCampaign ?? runtimeConfig?.promoCampaign ?? null;
+              const promoLive = isPromoCampaignActive(activePromo);
+              return (
+              <div className="flex-1 min-h-0 flex flex-col">
+                {secondaryHeader('Plans & Pricing')}
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
+                  <div className="max-w-5xl mx-auto">
+                    <div className="text-center max-w-xl mx-auto mb-6">
+                      <h1 className="font-display text-[22px] sm:text-[26px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
+                        Simple plans for every AI workflow
+                      </h1>
+                      <p className="mt-2 text-[13.5px] sm:text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                        Access fast AI chat, writing, coding, and creative studios from one unified workspace.
+                      </p>
+                      <div className="mt-4 inline-flex items-center gap-1 p-1 rounded-full border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B]">
+                        <button
+                          type="button"
+                          onClick={() => setPublicBillingCycle('monthly')}
+                          className={`px-3.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                            publicBillingCycle === 'monthly'
+                              ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          Monthly
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPublicBillingCycle('yearly')}
+                          className={`px-3.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                            publicBillingCycle === 'yearly'
+                              ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]'
+                              : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          Yearly (Save 20%)
+                        </button>
+                      </div>
+                    </div>
+
+                    {promoLive && activePromo && (
+                      <div className="mb-6 rounded-2xl border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-mono font-semibold shrink-0">
+                            <Tag className="w-3 h-3" />
+                            {activePromo.badgeText || `${activePromo.discountPercent}% OFF`}
+                          </span>
+                          <span className="text-xs font-medium text-emerald-950 dark:text-emerald-100 truncate">
+                            {activePromo.title}
+                          </span>
+                        </div>
+                        {activePromo.endsAt && (
+                          <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300 shrink-0">
+                            Ends {new Date(activePromo.endsAt).toLocaleDateString()}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                      {publicPlans.map((plan) => {
+                        const pricing = calculatePlanEffectivePricing(plan, activePromo);
+                        const effectiveCycleUsd =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyEffectiveUsd
+                            : pricing.monthlyEffectiveUsd;
+                        const activeDiscountPct =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyDiscountPercent
+                            : pricing.monthlyDiscountPercent;
+                        const effectiveMonthlyEquivalent =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyEffectiveUsd / 12
+                            : pricing.monthlyEffectiveUsd;
+                        const originalMonthlyEquivalent =
+                          publicBillingCycle === 'yearly'
+                            ? pricing.yearlyOriginalUsd / 12
+                            : pricing.monthlyOriginalUsd;
+                        const bdtTotal =
+                          effectiveCycleUsd > 0
+                            ? calculateManualBdtAmount(effectiveCycleUsd, publicBdtRate)
+                            : 0;
+
+                        return (
+                        <div
+                          key={plan.id}
+                          className={`rounded-3xl border p-6 flex flex-col justify-between ${
+                            plan.slug === 'pro'
+                              ? 'border-[#0D0D0D] dark:border-white bg-[#FAFAFA] dark:bg-[#1A1A1A]'
+                              : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121]'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <h2 className="font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
+                                {plan.name}
+                              </h2>
+                              {activeDiscountPct > 0 && pricing.badgeText && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
+                                  {pricing.badgeText}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                              {plan.targetAudience}
+                            </p>
+                            <div className="mt-5 flex items-baseline gap-1.5 flex-wrap">
+                              <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
+                                ${formatUsdPrice(effectiveMonthlyEquivalent)}
+                              </span>
+                              <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">/mo</span>
+                              {activeDiscountPct > 0 && (
+                                <span className="font-mono text-xs line-through text-[#8E8E93] tabular-nums">
+                                  ${formatUsdPrice(originalMonthlyEquivalent)}/mo
+                                </span>
+                              )}
+                            </div>
+                            {bdtTotal > 0 && (
+                              <p className="mt-0.5 text-[11px] font-mono text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
+                                ≈ ৳{bdtTotal.toLocaleString()} BDT/
+                                {publicBillingCycle === 'yearly' ? 'yr' : 'mo'}
+                              </p>
+                            )}
+                            <p className="mt-1 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
+                              {plan.monthlyCredits.toLocaleString()} credits/mo ·{' '}
+                              {plan.dailyRequestLimit} req/day
+                            </p>
+                            <ul className="mt-5 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
+                              {plan.features.map((feat, i) => (
+                                <li key={i} className="flex items-start gap-2">
+                                  <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#0D0D0D] dark:text-white" />
+                                  <span>{feat}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenAuth(
+                                'register',
+                                `Create a free account to get started with the ${plan.name} plan.`
+                              )
+                            }
+                            className={`mt-6 w-full py-2.5 px-4 rounded-full text-xs font-semibold transition-colors ${
+                              plan.slug === 'pro'
+                                ? 'bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D]'
+                                : 'border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                            }`}
+                          >
+                            {plan.monthlyPriceUsd === 0 ? 'Start for free' : `Choose ${plan.name}`}
+                          </button>
+                        </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              );
+            })())}
+
+          {(section === 'settings' || section === 'profile') &&
+            (user ? (
+              <div className="flex-1 min-h-0 flex flex-col">
+                {secondaryHeader(section === 'profile' ? 'Profile' : 'Settings')}
+                <div className="flex-1 min-h-0">
+                  <SettingsProfileView
+                    tab={section}
+                    user={user}
+                    models={models}
+                    theme={theme}
+                    onToggleTheme={onToggleTheme}
+                    onUserUpdated={onUserUpdated}
+                    onAccountDeleted={onLogout}
+                    onOpenLegal={onOpenLegal}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 min-h-0 flex flex-col">
+                {secondaryHeader('Settings')}
+                <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
+                  <div className="max-w-xl mx-auto space-y-6">
+                    <div>
+                      <h1 className="font-display text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white">
+                        Workspace Settings
+                      </h1>
+                      <p className="mt-1 text-[13.5px] text-[#6B6B6B] dark:text-[#A1A1AA]">
+                        Customize your appearance or log in to manage your account and preferences.
+                      </p>
+                    </div>
+
+                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-sm font-semibold text-[#0D0D0D] dark:text-white">
+                          Appearance
+                        </p>
+                        <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                          Current theme: {theme === 'dark' ? 'Dark' : 'Light'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onToggleTheme}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#D9D9D9] dark:border-[#424242] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
+                      >
+                        {theme === 'dark' ? (
+                          <>
+                            <Sun className="w-4 h-4" />
+                            <span>Switch to Light</span>
+                          </>
+                        ) : (
+                          <>
+                            <Moon className="w-4 h-4" />
+                            <span>Switch to Dark</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-sm font-semibold text-[#0D0D0D] dark:text-white">
+                          Guest Trial Allowance
+                        </p>
+                        <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA] tabular-nums">
+                          {guestQuota.remaining} of {guestQuota.limit} free guest chats remaining.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenAuth('register')}
+                        className="px-4 py-2 rounded-full text-xs font-semibold bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D]"
+                      >
+                        Sign up for free
+                      </button>
+                    </div>
+
+                    {onOpenLegal && (
+                      <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
+                          Policies &amp; Legal
+                        </p>
+                        <div className="flex items-center gap-4 text-xs font-medium">
+                          <button
+                            type="button"
+                            onClick={() => onOpenLegal('privacy')}
+                            className="text-[#0D0D0D] dark:text-white hover:underline"
+                          >
+                            Privacy Policy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenLegal('terms')}
+                            className="text-[#0D0D0D] dark:text-white hover:underline"
+                          >
+                            Terms of Service
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenLegal('refund')}
+                            className="text-[#0D0D0D] dark:text-white hover:underline"
+                          >
+                            Refund Policy
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+      </div>
+    </div>
+  );
+}

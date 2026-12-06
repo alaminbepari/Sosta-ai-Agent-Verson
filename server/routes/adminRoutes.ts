@@ -1,0 +1,1703 @@
+import crypto from 'node:crypto';
+import { Router, type RequestHandler } from 'express';
+import { z } from 'zod';
+import {
+  db,
+  getAutomatedGatewayConfig,
+  getManualPaymentConfig,
+  getPromoCampaignConfig,
+  getProviderFamilyVisibility,
+  getRuntimeConfig,
+  getSystemSettings,
+  logAdminActivity,
+  saveAutomatedGatewayConfig,
+  saveManualPaymentConfig,
+  savePromoCampaignConfig,
+  saveProviderFamilyVisibility,
+} from '../db';
+import {
+  classifyModelProviderFamily,
+  isProviderFamilyId,
+} from '../../shared/providerFamilies';
+import { isProviderEnvConfigured, resolveProviderApiKey } from '../aiRouter';
+import { adjustCreditsAtomic } from '../creditService';
+import {
+  activateVerifiedSubscriptionPayment,
+  getPaymentGatewayStatuses,
+} from '../paymentService';
+import { requireAdmin, revokeUserSessions } from '../security';
+import {
+  buildTotpUri,
+  generateTotpSecret,
+  getActiveAdminPortalPath,
+  isAdminAccessPinRequired,
+  logAdminSecurityEvent,
+  verifyTotpCode,
+} from '../adminSecurity';
+import {
+  getNextCycleDate,
+  isAllowedProviderBaseUrl,
+  normalizeAdminPortalPath,
+  parsePromoCampaign,
+} from '../../shared/billingLogic';
+import {
+  parseManualPaymentMetadata,
+  validateBdMobileNumber,
+} from '../../shared/manualPaymentLogic';
+
+const OWNER_ADMIN_EMAIL = 'shuvoniloy7@gmail.com';
+
+export const adminRouter = Router();
+adminRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+adminRouter.use(requireAdmin);
+
+// 1. Overview & Analytics
+adminRouter.get('/overview', (_req, res) => {
+  const userStats = db
+    .prepare(
+      `SELECT COUNT(*) as total_users,
+              COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) as active_users,
+              COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) as suspended_users
+       FROM users`
+    )
+    .get() as { total_users: number; active_users: number; suspended_users: number };
+
+  const subStats = db
+    .prepare(
+      `SELECT COUNT(*) as active_subscriptions FROM subscriptions WHERE status = 'active'`
+    )
+    .get() as { active_subscriptions: number };
+
+  const usageStats = db
+    .prepare(
+      `SELECT COUNT(*) as total_requests,
+              COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+              COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+              COALESCE(SUM(credits_used), 0) as total_credits_used,
+              COALESCE(SUM(estimated_cost_usd), 0) as total_provider_cost_usd
+       FROM usage_logs`
+    )
+    .get() as {
+    total_requests: number;
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_credits_used: number;
+    total_provider_cost_usd: number;
+  };
+
+  const revenueStats = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN status = 'verified' THEN amount_usd ELSE 0 END), 0) as total_revenue_usd,
+              COALESCE(SUM(CASE WHEN status = 'refunded' THEN amount_usd ELSE 0 END), 0) as total_refunded_usd
+       FROM payments`
+    )
+    .get() as { total_revenue_usd: number; total_refunded_usd: number };
+
+  const dailyUsage = db
+    .prepare(
+      `SELECT day, requests, credits, tokens, cost_usd
+       FROM (
+         SELECT substr(created_at, 1, 10) as day,
+                COUNT(*) as requests,
+                COALESCE(SUM(credits_used), 0) as credits,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
+                COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
+         FROM usage_logs
+         GROUP BY substr(created_at, 1, 10)
+         ORDER BY day DESC
+         LIMIT 30
+       ) recent
+       ORDER BY day ASC`
+    )
+    .all();
+
+  const modelBreakdown = db
+    .prepare(
+      `SELECT u.model_id,
+              COALESCE(m.display_name, u.model_id) as model_name,
+              u.provider_slug,
+              COUNT(*) as requests,
+              COALESCE(SUM(u.credits_used), 0) as credits,
+              COALESCE(SUM(u.estimated_cost_usd), 0) as cost_usd,
+              COALESCE(AVG(u.latency_ms), 0) as avg_latency_ms
+       FROM usage_logs u
+       LEFT JOIN ai_models m ON m.id = u.model_id
+       GROUP BY u.model_id
+       ORDER BY requests DESC`
+    )
+    .all();
+
+  const netProfitEstimate = Number(
+    (revenueStats.total_revenue_usd - revenueStats.total_refunded_usd - usageStats.total_provider_cost_usd).toFixed(2)
+  );
+
+  res.json({
+    kpis: {
+      totalUsers: userStats.total_users,
+      activeUsers: userStats.active_users,
+      suspendedUsers: userStats.suspended_users,
+      activeSubscriptions: subStats.active_subscriptions,
+      totalRequests: usageStats.total_requests,
+      totalTokens: usageStats.total_input_tokens + usageStats.total_output_tokens,
+      totalCreditsUsed: usageStats.total_credits_used,
+      totalProviderCostUsd: Number(usageStats.total_provider_cost_usd.toFixed(4)),
+      totalRevenueUsd: Number(revenueStats.total_revenue_usd.toFixed(2)),
+      totalRefundedUsd: Number(revenueStats.total_refunded_usd.toFixed(2)),
+      netProfitEstimateUsd: netProfitEstimate,
+    },
+    dailyUsage,
+    modelBreakdown,
+  });
+});
+
+// 2. User Management
+adminRouter.get('/users', (req, res) => {
+  const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+
+  let sql = `
+    SELECT u.id, u.email, u.name, u.role, u.status, u.credits_balance, u.plan_id,
+           u.billing_cycle, u.cycle_renews_at, u.created_at,
+           p.name as plan_name,
+           (SELECT COUNT(*) FROM usage_logs ul WHERE ul.user_id = u.id) as request_count
+    FROM users u
+    JOIN subscription_plans p ON p.id = u.plan_id
+    WHERE 1=1
+  `;
+  const params: unknown[] = [];
+  if (status === 'active' || status === 'suspended') {
+    sql += ' AND u.status = ?';
+    params.push(status);
+  }
+  if (search) {
+    sql += ' AND (u.email LIKE ? OR u.name LIKE ?)';
+    params.push(`%${search}%`, `%${search}%`);
+  }
+  sql += ' ORDER BY u.created_at DESC';
+
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  res.json({
+    users: rows.map((u) => ({
+      id: String(u.id),
+      email: String(u.email),
+      name: String(u.name),
+      role: String(u.role),
+      status: String(u.status),
+      creditsBalance: Number(u.credits_balance),
+      planId: String(u.plan_id),
+      planName: String(u.plan_name),
+      billingCycle: String(u.billing_cycle),
+      cycleRenewsAt: String(u.cycle_renews_at),
+      requestCount: Number(u.request_count ?? 0),
+      createdAt: String(u.created_at),
+    })),
+  });
+});
+
+const patchUserSchema = z.object({
+  name: z.string().min(2).max(80).optional(),
+  role: z.enum(['user', 'admin']).optional(),
+  status: z.enum(['active', 'suspended']).optional(),
+  planId: z.string().min(1).optional(),
+  grantPlanCredits: z.boolean().optional(),
+  creditDelta: z.number().int().min(-1_000_000).max(1_000_000).optional(),
+  creditReason: z.string().max(200).optional(),
+});
+
+adminRouter.patch('/users/:id', (req, res) => {
+  const parsed = patchUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid user update.' });
+    return;
+  }
+
+  const targetId = req.params.id;
+  const target = db
+    .prepare('SELECT id, email, role, plan_id, billing_cycle FROM users WHERE id = ?')
+    .get(targetId) as
+    | { id: string; email: string; role: string; plan_id: string; billing_cycle: 'monthly' | 'yearly' }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  const isTargetOwner = target.email.toLowerCase() === OWNER_ADMIN_EMAIL;
+  if ((targetId === req.authUser!.id || isTargetOwner) && parsed.data.status === 'suspended') {
+    res.status(400).json({ error: 'Cannot suspend your own account or the primary owner administrator.' });
+    return;
+  }
+
+  if (parsed.data.role === 'user' && target.role === 'admin') {
+    if (isTargetOwner) {
+      res.status(403).json({ error: 'The primary owner administrator cannot be demoted.' });
+      return;
+    }
+    const adminCount = (
+      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }
+    ).c;
+    if (adminCount <= 1) {
+      res.status(400).json({ error: 'Cannot demote the last remaining administrator.' });
+      return;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  if (parsed.data.name) {
+    db.prepare('UPDATE users SET name = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.name.trim(),
+      nowIso,
+      targetId
+    );
+  }
+  if (parsed.data.role) {
+    db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.role,
+      nowIso,
+      targetId
+    );
+  }
+  if (parsed.data.status) {
+    db.prepare('UPDATE users SET status = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.status,
+      nowIso,
+      targetId
+    );
+    if (parsed.data.status === 'suspended') {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+    }
+  }
+  if (parsed.data.planId && parsed.data.planId !== target.plan_id) {
+    const planExists = db
+      .prepare('SELECT id, name, monthly_credits FROM subscription_plans WHERE id = ?')
+      .get(parsed.data.planId) as { id: string; name: string; monthly_credits: number } | undefined;
+    if (!planExists) {
+      res.status(404).json({ error: 'Target subscription plan not found.' });
+      return;
+    }
+    const nextRenewal = getNextCycleDate(target.billing_cycle || 'monthly');
+    const syncPlanTx = db.transaction(() => {
+      db.prepare(
+        'UPDATE users SET plan_id = ?, cycle_renews_at = ?, updated_at = ? WHERE id = ?'
+      ).run(planExists.id, nextRenewal, nowIso, targetId);
+
+      // Sync active subscriptions ledger so Financials reflects admin plan updates
+      db.prepare(
+        "UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE user_id = ? AND status = 'active'"
+      ).run(nowIso, targetId);
+
+      db.prepare(`
+        INSERT INTO subscriptions (
+          id, user_id, plan_id, billing_cycle, status, gateway, external_sub_id,
+          current_period_start, current_period_end, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'active', 'manual', NULL, ?, ?, ?, ?)
+      `).run(
+        'sub-' + crypto.randomUUID(),
+        targetId,
+        planExists.id,
+        target.billing_cycle || 'monthly',
+        nowIso,
+        nextRenewal,
+        nowIso,
+        nowIso
+      );
+    });
+    syncPlanTx();
+
+    if (parsed.data.grantPlanCredits && planExists.monthly_credits > 0) {
+      adjustCreditsAtomic({
+        userId: targetId,
+        delta: planExists.monthly_credits,
+        type: 'plan_upgrade',
+        description: `Admin plan change to ${planExists.name} (${planExists.monthly_credits} credits)`,
+      });
+    }
+  }
+  if (parsed.data.creditDelta && parsed.data.creditDelta !== 0) {
+    adjustCreditsAtomic({
+      userId: targetId,
+      delta: parsed.data.creditDelta,
+      type: 'admin_adjustment',
+      description: parsed.data.creditReason?.trim() || 'Administrator credit adjustment',
+    });
+  }
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_user',
+    targetType: 'user',
+    targetId,
+    details: parsed.data as Record<string, unknown>,
+  });
+
+  res.json({ ok: true });
+});
+
+adminRouter.post('/users/:id/revoke-sessions', (req, res) => {
+  const target = db.prepare('SELECT id, email FROM users WHERE id = ?').get(req.params.id) as
+    | { id: string; email: string }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  const keepToken = target.id === req.authUser!.id ? req.sessionTokenHash : undefined;
+  const revokedCount = revokeUserSessions(target.id, keepToken);
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'revoke_user_sessions',
+    targetType: 'user',
+    targetId: target.id,
+    details: { email: target.email, revokedCount },
+  });
+  res.json({ ok: true, revokedCount });
+});
+
+adminRouter.delete('/users/:id', (req, res) => {
+  const target = db
+    .prepare('SELECT id, email, role FROM users WHERE id = ?')
+    .get(req.params.id) as { id: string; email: string; role: string } | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  if (target.id === req.authUser!.id || target.email.toLowerCase() === OWNER_ADMIN_EMAIL) {
+    res.status(403).json({
+      error: 'You cannot delete your own account or the primary owner administrator.',
+    });
+    return;
+  }
+  if (target.role === 'admin') {
+    const adminCount = (
+      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }
+    ).c;
+    if (adminCount <= 1) {
+      res.status(403).json({ error: 'Cannot delete the last remaining administrator.' });
+      return;
+    }
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  })();
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'delete_user',
+    targetType: 'user',
+    targetId: target.id,
+    details: { email: target.email },
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.get('/users/:id/usage', (req, res) => {
+  const logs = db
+    .prepare(
+      `SELECT u.*, m.display_name as model_name
+       FROM usage_logs u
+       LEFT JOIN ai_models m ON m.id = u.model_id
+       WHERE u.user_id = ?
+       ORDER BY u.created_at DESC
+       LIMIT 40`
+    )
+    .all(req.params.id);
+  const transactions = db
+    .prepare('SELECT * FROM credit_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 40')
+    .all(req.params.id);
+  res.json({ logs, transactions });
+});
+
+// 3. AI Providers (Environment-based server credentials only — no UI secret inputs)
+adminRouter.get('/providers', (_req, res) => {
+  const rows = db.prepare('SELECT * FROM ai_providers ORDER BY name ASC').all() as Array<
+    Record<string, unknown>
+  >;
+  res.json({
+    providers: rows.map((p) => ({
+      id: String(p.id),
+      slug: String(p.slug),
+      name: String(p.name),
+      baseUrl: String(p.base_url),
+      envKeyName: String(p.env_key_name),
+      isConfigured: isProviderEnvConfigured(String(p.env_key_name)),
+      isActive: Boolean(p.is_active),
+      timeoutMs: Number(p.timeout_ms),
+      maxRetries: Number(p.max_retries),
+      rateLimitRpm: Number(p.rate_limit_rpm),
+      updatedAt: String(p.updated_at),
+    })),
+  });
+});
+
+const patchProviderSchema = z.object({
+  isActive: z.boolean().optional(),
+  baseUrl: z.string().url().optional(),
+  timeoutMs: z.number().int().min(5000).max(180000).optional(),
+  maxRetries: z.number().int().min(0).max(5).optional(),
+  rateLimitRpm: z.number().int().min(1).max(10000).optional(),
+});
+
+adminRouter.patch('/providers/:id', (req, res) => {
+  const parsed = patchProviderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid provider settings.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM ai_providers WHERE id = ?').get(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Provider not found.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  if (parsed.data.isActive !== undefined) {
+    db.prepare('UPDATE ai_providers SET is_active = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.isActive ? 1 : 0,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.baseUrl !== undefined) {
+    const urlCheck = isAllowedProviderBaseUrl(parsed.data.baseUrl);
+    if (!urlCheck.valid) {
+      res.status(400).json({ error: urlCheck.error || 'Invalid provider Base URL.' });
+      return;
+    }
+    db.prepare('UPDATE ai_providers SET base_url = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.baseUrl.trim(),
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.timeoutMs !== undefined) {
+    db.prepare('UPDATE ai_providers SET timeout_ms = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.timeoutMs,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.maxRetries !== undefined) {
+    db.prepare('UPDATE ai_providers SET max_retries = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.maxRetries,
+      nowIso,
+      req.params.id
+    );
+  }
+  if (parsed.data.rateLimitRpm !== undefined) {
+    db.prepare('UPDATE ai_providers SET rate_limit_rpm = ?, updated_at = ? WHERE id = ?').run(
+      parsed.data.rateLimitRpm,
+      nowIso,
+      req.params.id
+    );
+  }
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_provider',
+    targetType: 'ai_provider',
+    targetId: req.params.id,
+    details: parsed.data as Record<string, unknown>,
+  });
+
+  res.json({ ok: true });
+});
+
+// Safe allowlisted health check endpoints per provider slug (prevents SSRF)
+const PROVIDER_HEALTH_PROBES: Record<
+  string,
+  (apiKey: string) => { url: string; headers: Record<string, string> }
+> = {
+  google: (key) => ({
+    url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+    headers: { 'x-goog-api-key': key },
+  }),
+  openai: (key) => ({
+    url: 'https://api.openai.com/v1/models',
+    headers: { Authorization: `Bearer ${key}` },
+  }),
+  openrouter: (key) => ({
+    url: 'https://openrouter.ai/api/v1/auth/key',
+    headers: { Authorization: `Bearer ${key}` },
+  }),
+  anthropic: (key) => ({
+    url: 'https://api.anthropic.com/v1/models',
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+  }),
+  deepseek: (key) => ({
+    url: 'https://api.deepseek.com/models',
+    headers: { Authorization: `Bearer ${key}` },
+  }),
+};
+
+adminRouter.post('/providers/:id/test', async (req, res) => {
+  const provider = db
+    .prepare('SELECT id, slug, name, env_key_name FROM ai_providers WHERE id = ?')
+    .get(req.params.id) as
+    | { id: string; slug: string; name: string; env_key_name: string }
+    | undefined;
+  if (!provider) {
+    res.status(404).json({ error: 'Provider not found.' });
+    return;
+  }
+
+  const apiKey = resolveProviderApiKey(provider.env_key_name);
+  if (!apiKey) {
+    res.json({
+      ok: false,
+      latencyMs: 0,
+      message: `${provider.env_key_name} is not set in server environment secrets.`,
+    });
+    return;
+  }
+
+  const probeBuilder = PROVIDER_HEALTH_PROBES[provider.slug];
+  if (!probeBuilder) {
+    res.json({ ok: false, latencyMs: 0, message: 'Health probe not available for this provider.' });
+    return;
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const probe = probeBuilder(apiKey);
+    const response = await fetch(probe.url, {
+      method: 'GET',
+      headers: probe.headers,
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (response.ok) {
+      res.json({
+        ok: true,
+        latencyMs,
+        status: response.status,
+        message: `${provider.name} connected successfully (${latencyMs} ms).`,
+      });
+    } else {
+      res.json({
+        ok: false,
+        latencyMs,
+        status: response.status,
+        message: `${provider.name} rejected the key or returned HTTP ${response.status}.`,
+      });
+    }
+  } catch (err) {
+    res.json({
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      message:
+        err instanceof Error && err.name === 'AbortError'
+          ? `${provider.name} timed out after 10s.`
+          : `${provider.name} connection check failed.`,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// 4. AI Models CRUD
+adminRouter.get('/models', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rows = db
+    .prepare(
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id
+       ORDER BY p.name ASC, m.min_plan_tier ASC, m.display_name ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  res.json({
+    models: rows.map((r) => ({
+      id: String(r.id),
+      providerId: String(r.provider_id),
+      providerSlug: String(r.provider_slug),
+      providerName: String(r.provider_name),
+      providerConfigured: isProviderEnvConfigured(String(r.env_key_name)),
+      providerActive: Boolean(r.provider_active),
+      modelKey: String(r.model_key),
+      displayName: String(r.display_name),
+      description: String(r.description ?? ''),
+      capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+      creditCostBase: Number(r.credit_cost_base),
+      creditCostPer1kTokens: Number(r.credit_cost_per_1k_tokens),
+      providerInputCostPer1m: Number(r.provider_input_cost_per_1m),
+      providerOutputCostPer1m: Number(r.provider_output_cost_per_1m),
+      maxInputTokens: Number(r.max_input_tokens),
+      maxOutputTokens: Number(r.max_output_tokens),
+      minPlanTier: Number(r.min_plan_tier),
+      isActive: Boolean(r.is_active),
+    })),
+    providerFamilyVisibility: getProviderFamilyVisibility(),
+  });
+});
+
+const providerFamilyToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
+adminRouter.patch('/provider-families/:familyId', (req, res) => {
+  const familyId = String(req.params.familyId || '').trim().toLowerCase();
+  if (!isProviderFamilyId(familyId)) {
+    res.status(400).json({ error: 'Invalid AI provider family.' });
+    return;
+  }
+
+  const parsed = providerFamilyToggleSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'enabled must be a boolean.' });
+    return;
+  }
+
+  const providerFamilyVisibility = saveProviderFamilyVisibility({
+    [familyId]: parsed.data.enabled,
+  });
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: parsed.data.enabled ? 'enable_provider_family' : 'disable_provider_family',
+    targetType: 'provider_family',
+    targetId: familyId,
+    details: { enabled: parsed.data.enabled },
+  });
+
+  res.json({ ok: true, providerFamilyVisibility });
+});
+
+const bulkFamilyModelsToggleSchema = z.object({
+  isActive: z.boolean(),
+});
+
+adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
+  const familyId = String(req.params.familyId || '').trim().toLowerCase();
+  if (!isProviderFamilyId(familyId) && familyId !== 'media') {
+    res.status(400).json({ error: 'Invalid provider group.' });
+    return;
+  }
+
+  const parsed = bulkFamilyModelsToggleSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'isActive must be a boolean.' });
+    return;
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, p.slug as provider_slug
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const targetIds: string[] = [];
+  for (const r of rows) {
+    const family = classifyModelProviderFamily({
+      id: String(r.id),
+      modelKey: String(r.model_key),
+      displayName: String(r.display_name),
+      providerSlug: String(r.provider_slug),
+      capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+    });
+    if ((familyId === 'media' && family === null) || family === familyId) {
+      targetIds.push(String(r.id));
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updateStmt = db.prepare('UPDATE ai_models SET is_active = ?, updated_at = ? WHERE id = ?');
+  const tx = db.transaction((ids: string[]) => {
+    for (const id of ids) {
+      updateStmt.run(parsed.data.isActive ? 1 : 0, nowIso, id);
+    }
+  });
+  tx(targetIds);
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: parsed.data.isActive ? 'bulk_enable_family_models' : 'bulk_disable_family_models',
+    targetType: 'provider_family',
+    targetId: familyId,
+    details: { isActive: parsed.data.isActive, affectedCount: targetIds.length },
+  });
+
+  res.json({ ok: true, affectedCount: targetIds.length });
+});
+
+const modelPayloadSchema = z.object({
+  providerId: z.string().min(1),
+  modelKey: z.string().min(1).max(120),
+  displayName: z.string().min(1).max(120),
+  description: z.string().max(400).default(''),
+  capabilities: z
+    .array(z.enum(['chat', 'writing', 'coding', 'vision', 'image', 'video', 'reasoning']))
+    .min(1),
+  creditCostBase: z.number().min(0).max(1_000_000),
+  creditCostPer1kTokens: z.number().min(0).max(100_000),
+  providerInputCostPer1m: z.number().min(0).max(500),
+  providerOutputCostPer1m: z.number().min(0).max(500),
+  maxInputTokens: z.number().int().min(1000).max(2_000_000),
+  maxOutputTokens: z.number().int().min(256).max(128_000),
+  minPlanTier: z.number().int().min(0).max(10),
+  isActive: z.boolean().default(true),
+});
+
+adminRouter.post('/models', (req, res) => {
+  const parsed = modelPayloadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid model fields.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = 'mdl-' + crypto.randomUUID().slice(0, 12);
+  const d = parsed.data;
+
+  db.prepare(`
+    INSERT INTO ai_models (
+      id, provider_id, model_key, display_name, description, capabilities_json,
+      credit_cost_base, credit_cost_per_1k_tokens, provider_input_cost_per_1m,
+      provider_output_cost_per_1m, max_input_tokens, max_output_tokens,
+      min_plan_tier, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    d.providerId,
+    d.modelKey.trim(),
+    d.displayName.trim(),
+    d.description.trim(),
+    JSON.stringify(d.capabilities),
+    d.creditCostBase,
+    d.creditCostPer1kTokens,
+    d.providerInputCostPer1m,
+    d.providerOutputCostPer1m,
+    d.maxInputTokens,
+    d.maxOutputTokens,
+    d.minPlanTier,
+    d.isActive ? 1 : 0,
+    nowIso,
+    nowIso
+  );
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'create_model',
+    targetType: 'ai_model',
+    targetId: id,
+    details: { displayName: d.displayName, modelKey: d.modelKey },
+  });
+
+  res.status(201).json({ id });
+});
+
+adminRouter.patch('/models/:id', (req, res) => {
+  const parsed = modelPayloadSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid model update.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM ai_models WHERE id = ?').get(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Model not found.' });
+    return;
+  }
+
+  const d = parsed.data;
+  const nowIso = new Date().toISOString();
+  const updates: string[] = ['updated_at = ?'];
+  const values: unknown[] = [nowIso];
+
+  const fieldMap: Array<[keyof typeof d, string, (v: unknown) => unknown]> = [
+    ['providerId', 'provider_id', (v) => v],
+    ['modelKey', 'model_key', (v) => String(v).trim()],
+    ['displayName', 'display_name', (v) => String(v).trim()],
+    ['description', 'description', (v) => String(v).trim()],
+    ['capabilities', 'capabilities_json', (v) => JSON.stringify(v)],
+    ['creditCostBase', 'credit_cost_base', (v) => v],
+    ['creditCostPer1kTokens', 'credit_cost_per_1k_tokens', (v) => v],
+    ['providerInputCostPer1m', 'provider_input_cost_per_1m', (v) => v],
+    ['providerOutputCostPer1m', 'provider_output_cost_per_1m', (v) => v],
+    ['maxInputTokens', 'max_input_tokens', (v) => v],
+    ['maxOutputTokens', 'max_output_tokens', (v) => v],
+    ['minPlanTier', 'min_plan_tier', (v) => v],
+    ['isActive', 'is_active', (v) => (v ? 1 : 0)],
+  ];
+
+  for (const [key, col, transform] of fieldMap) {
+    if (d[key] !== undefined) {
+      updates.push(`${col} = ?`);
+      values.push(transform(d[key]));
+    }
+  }
+
+  values.push(req.params.id);
+  db.prepare(`UPDATE ai_models SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_model',
+    targetType: 'ai_model',
+    targetId: req.params.id,
+    details: d as Record<string, unknown>,
+  });
+
+  res.json({ ok: true });
+});
+
+adminRouter.delete('/models/:id', (req, res) => {
+  const result = db.prepare('DELETE FROM ai_models WHERE id = ?').run(req.params.id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Model not found.' });
+    return;
+  }
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'delete_model',
+    targetType: 'ai_model',
+    targetId: req.params.id,
+  });
+  res.json({ ok: true });
+});
+
+// 5. Subscription Plans & Offer Campaigns CRUD
+adminRouter.get('/plans', (_req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM subscription_plans ORDER BY tier_level ASC')
+    .all() as Array<Record<string, unknown>>;
+  res.json({
+    plans: rows.map((r) => ({
+      id: String(r.id),
+      slug: String(r.slug),
+      name: String(r.name),
+      targetAudience: String(r.target_audience ?? ''),
+      monthlyPriceUsd: Number(r.monthly_price_usd),
+      yearlyPriceUsd: Number(r.yearly_price_usd),
+      monthlyCredits: Number(r.monthly_credits),
+      allowedModelIds: JSON.parse(String(r.allowed_model_ids_json || '[]')),
+      maxInputTokens: Number(r.max_input_tokens),
+      maxOutputTokens: Number(r.max_output_tokens),
+      maxFileSizeMb: Number(r.max_file_size_mb),
+      dailyRequestLimit: Number(r.daily_request_limit),
+      features: JSON.parse(String(r.features_json || '[]')),
+      tierLevel: Number(r.tier_level),
+      isActive: Boolean(r.is_active),
+      updatedAt: String(r.updated_at),
+    })),
+    promoCampaign: getPromoCampaignConfig(),
+    bdtRate: getManualPaymentConfig().bdtRate,
+  });
+});
+
+const planSchema = z.object({
+  slug: z.string().min(2).max(40).regex(/^[a-z0-9-]+$/),
+  name: z.string().min(2).max(60),
+  targetAudience: z.string().max(140).default(''),
+  monthlyPriceUsd: z.number().min(0).max(10000),
+  yearlyPriceUsd: z.number().min(0).max(100000),
+  monthlyCredits: z.number().int().min(0).max(100_000_000),
+  allowedModelIds: z.array(z.string()).default(['*']),
+  maxInputTokens: z.number().int().min(1000).max(2_000_000),
+  maxOutputTokens: z.number().int().min(256).max(128_000),
+  maxFileSizeMb: z.number().int().min(1).max(200),
+  dailyRequestLimit: z.number().int().min(1).max(100_000),
+  features: z.array(z.string()).default([]),
+  tierLevel: z.number().int().min(0).max(10),
+  isActive: z.boolean().default(true),
+});
+
+adminRouter.post('/plans', (req, res) => {
+  const parsed = planSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid subscription plan.' });
+    return;
+  }
+  const d = parsed.data;
+  const id = 'plan-' + d.slug;
+  const nowIso = new Date().toISOString();
+  try {
+    db.prepare(`
+      INSERT INTO subscription_plans (
+        id, slug, name, target_audience, monthly_price_usd, yearly_price_usd,
+        monthly_credits, allowed_model_ids_json, max_input_tokens, max_output_tokens,
+        max_file_size_mb, daily_request_limit, features_json, tier_level, is_active, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      d.slug,
+      d.name,
+      d.targetAudience,
+      d.monthlyPriceUsd,
+      d.yearlyPriceUsd,
+      d.monthlyCredits,
+      JSON.stringify(d.allowedModelIds),
+      d.maxInputTokens,
+      d.maxOutputTokens,
+      d.maxFileSizeMb,
+      d.dailyRequestLimit,
+      JSON.stringify(d.features),
+      d.tierLevel,
+      d.isActive ? 1 : 0,
+      nowIso
+    );
+  } catch {
+    res.status(409).json({ error: 'A plan with that slug already exists.' });
+    return;
+  }
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'create_plan',
+    targetType: 'subscription_plan',
+    targetId: id,
+    details: { name: d.name, monthlyPriceUsd: d.monthlyPriceUsd },
+  });
+  res.status(201).json({ id });
+});
+
+adminRouter.patch('/plans/:id', (req, res) => {
+  const parsed = planSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid plan update.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM subscription_plans WHERE id = ?').get(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Plan not found.' });
+    return;
+  }
+  const d = parsed.data;
+  const updates: string[] = ['updated_at = ?'];
+  const values: unknown[] = [new Date().toISOString()];
+
+  const map: Array<[keyof typeof d, string, (v: unknown) => unknown]> = [
+    ['name', 'name', (v) => v],
+    ['targetAudience', 'target_audience', (v) => v],
+    ['monthlyPriceUsd', 'monthly_price_usd', (v) => v],
+    ['yearlyPriceUsd', 'yearly_price_usd', (v) => v],
+    ['monthlyCredits', 'monthly_credits', (v) => v],
+    ['allowedModelIds', 'allowed_model_ids_json', (v) => JSON.stringify(v)],
+    ['maxInputTokens', 'max_input_tokens', (v) => v],
+    ['maxOutputTokens', 'max_output_tokens', (v) => v],
+    ['maxFileSizeMb', 'max_file_size_mb', (v) => v],
+    ['dailyRequestLimit', 'daily_request_limit', (v) => v],
+    ['features', 'features_json', (v) => JSON.stringify(v)],
+    ['tierLevel', 'tier_level', (v) => v],
+    ['isActive', 'is_active', (v) => (v ? 1 : 0)],
+  ];
+
+  for (const [k, col, fn] of map) {
+    if (d[k] !== undefined) {
+      updates.push(`${col} = ?`);
+      values.push(fn(d[k]));
+    }
+  }
+  values.push(req.params.id);
+  db.prepare(`UPDATE subscription_plans SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_plan',
+    targetType: 'subscription_plan',
+    targetId: req.params.id,
+    details: d as Record<string, unknown>,
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.delete('/plans/:id', (req, res) => {
+  const planId = String(req.params.id || '').trim();
+  if (planId === 'plan-free') {
+    res.status(400).json({ error: 'The default Free plan cannot be deleted.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, name FROM subscription_plans WHERE id = ?')
+    .get(planId) as { id: string; name: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Plan not found.' });
+    return;
+  }
+  const assignedUsers = (
+    db.prepare('SELECT COUNT(*) as c FROM users WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  if (assignedUsers > 0) {
+    res.status(409).json({
+      error: `Cannot delete ${existing.name} while ${assignedUsers} user(s) are assigned to it. Reassign users or hide the plan instead.`,
+    });
+    return;
+  }
+  const subRefs = (
+    db.prepare('SELECT COUNT(*) as c FROM subscriptions WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  const payRefs = (
+    db.prepare('SELECT COUNT(*) as c FROM payments WHERE plan_id = ?').get(planId) as { c: number }
+  ).c;
+  if (subRefs > 0 || payRefs > 0) {
+    res.status(409).json({
+      error: `Cannot delete ${existing.name} because billing history references it. Uncheck "Plan visible & active" to hide it instead.`,
+    });
+    return;
+  }
+
+  db.prepare('DELETE FROM subscription_plans WHERE id = ?').run(planId);
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'delete_plan',
+    targetType: 'subscription_plan',
+    targetId: planId,
+    details: { name: existing.name },
+  });
+  res.json({ ok: true });
+});
+
+const promoCampaignSchema = z.object({
+  enabled: z.boolean(),
+  title: z.string().max(80).default('Limited-Time Offer'),
+  badgeText: z.string().max(32).default(''),
+  discountPercent: z.number().min(0).max(90),
+  appliesToCycle: z.enum(['both', 'monthly', 'yearly']).default('both'),
+  targetPlanIds: z.array(z.string().min(1).max(80)).min(1).default(['*']),
+  endsAt: z.string().nullable().optional(),
+});
+
+const handleUpdatePromoCampaign: RequestHandler = (req, res) => {
+  const parsed = promoCampaignSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid offer campaign settings.',
+    });
+    return;
+  }
+  const clean = parsePromoCampaign(parsed.data);
+  const saved = savePromoCampaignConfig(clean);
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_promo_campaign',
+    targetType: 'system_settings',
+    targetId: 'promoCampaign',
+    details: { ...saved },
+  });
+  res.json({ ok: true, promoCampaign: saved });
+};
+
+adminRouter.patch('/promo-campaign', handleUpdatePromoCampaign);
+adminRouter.post('/promo-campaign', handleUpdatePromoCampaign);
+
+// 6. Payments, Subscriptions & Usage Logs
+adminRouter.get('/financials', (_req, res) => {
+  const payments = db
+    .prepare(
+      `SELECT p.*, u.email as user_email, pl.name as plan_name
+       FROM payments p
+       JOIN users u ON u.id = p.user_id
+       LEFT JOIN subscription_plans pl ON pl.id = p.plan_id
+       ORDER BY p.created_at DESC
+       LIMIT 100`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const subscriptions = db
+    .prepare(
+      `SELECT s.*, u.email as user_email, u.name as user_name, pl.name as plan_name
+       FROM subscriptions s
+       JOIN users u ON u.id = s.user_id
+       JOIN subscription_plans pl ON pl.id = s.plan_id
+       ORDER BY s.created_at DESC
+       LIMIT 100`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const automatedGatewayConfig = getAutomatedGatewayConfig();
+  const automatedGateways = getPaymentGatewayStatuses().map((gw) => ({
+    ...gw,
+    enabled: automatedGatewayConfig[gw.gateway],
+  }));
+
+  res.json({
+    manualPayment: getManualPaymentConfig(),
+    automatedGatewayConfig,
+    automatedGateways,
+    payments: payments.map((p) => ({
+      id: String(p.id),
+      userId: String(p.user_id),
+      userEmail: String(p.user_email),
+      planId: String(p.plan_id),
+      planName: String(p.plan_name ?? p.plan_id),
+      billingCycle: String(p.billing_cycle),
+      amountUsd: Number(p.amount_usd),
+      currency: String(p.currency),
+      gateway: String(p.gateway),
+      gatewaySessionId: p.gateway_session_id ? String(p.gateway_session_id) : null,
+      status: String(p.status),
+      manualMeta: parseManualPaymentMetadata(p.metadata_json),
+      createdAt: String(p.created_at),
+    })),
+    subscriptions: subscriptions.map((s) => ({
+      id: String(s.id),
+      userId: String(s.user_id),
+      userEmail: String(s.user_email),
+      userName: String(s.user_name),
+      planId: String(s.plan_id),
+      planName: String(s.plan_name),
+      billingCycle: String(s.billing_cycle),
+      status: String(s.status),
+      gateway: String(s.gateway),
+      externalSubId: s.external_sub_id ? String(s.external_sub_id) : null,
+      currentPeriodStart: String(s.current_period_start),
+      currentPeriodEnd: String(s.current_period_end),
+      createdAt: String(s.created_at),
+    })),
+  });
+});
+
+const manualPaymentConfigSchema = z.object({
+  enabled: z.boolean(),
+  bkashEnabled: z.boolean(),
+  bkashNumber: z.string().max(30),
+  bkashAccountType: z.enum(['personal', 'merchant', 'agent']),
+  nagadEnabled: z.boolean(),
+  nagadNumber: z.string().max(30),
+  nagadAccountType: z.enum(['personal', 'merchant', 'agent']),
+  bdtRate: z.number().min(50).max(500),
+  instructions: z.string().max(600),
+});
+
+const handleUpdateManualPaymentConfig: RequestHandler = (req, res) => {
+  const parsed = manualPaymentConfigSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid manual payment settings.',
+    });
+    return;
+  }
+
+  const d = parsed.data;
+  let normalizedBkash = '';
+  if (d.bkashNumber.trim()) {
+    const check = validateBdMobileNumber(d.bkashNumber);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ error: `bKash number: ${check.error}` });
+      return;
+    }
+    normalizedBkash = check.normalized;
+  }
+
+  let normalizedNagad = '';
+  if (d.nagadNumber.trim()) {
+    const check = validateBdMobileNumber(d.nagadNumber);
+    if (!check.valid || !check.normalized) {
+      res.status(400).json({ error: `Nagad number: ${check.error}` });
+      return;
+    }
+    normalizedNagad = check.normalized;
+  }
+
+  const saved = saveManualPaymentConfig({
+    enabled: d.enabled,
+    bkashEnabled: d.bkashEnabled,
+    bkashNumber: normalizedBkash,
+    bkashAccountType: d.bkashAccountType,
+    nagadEnabled: d.nagadEnabled,
+    nagadNumber: normalizedNagad,
+    nagadAccountType: d.nagadAccountType,
+    bdtRate: d.bdtRate,
+    instructions: d.instructions,
+  });
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_manual_payment_config',
+    targetType: 'system_settings',
+    targetId: 'manual_payment',
+    details: {
+      enabled: saved.enabled,
+      bkashEnabled: saved.bkashEnabled,
+      bkashConfigured: Boolean(saved.bkashNumber),
+      nagadEnabled: saved.nagadEnabled,
+      nagadConfigured: Boolean(saved.nagadNumber),
+      bdtRate: saved.bdtRate,
+    },
+  });
+
+  res.json({ ok: true, manualPayment: saved });
+};
+
+adminRouter.patch('/manual-payment-config', handleUpdateManualPaymentConfig);
+adminRouter.post('/manual-payment-config', handleUpdateManualPaymentConfig);
+
+const automatedGatewayConfigSchema = z.object({
+  stripe: z.boolean(),
+  sslcommerz: z.boolean(),
+  bkash: z.boolean(),
+});
+
+const handleUpdateAutomatedGatewayConfig: RequestHandler = (req, res) => {
+  const parsed = automatedGatewayConfigSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid gateway visibility settings.',
+    });
+    return;
+  }
+
+  const saved = saveAutomatedGatewayConfig(parsed.data);
+  const automatedGateways = getPaymentGatewayStatuses().map((gw) => ({
+    ...gw,
+    enabled: saved[gw.gateway],
+  }));
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_automated_gateway_config',
+    targetType: 'system_settings',
+    targetId: 'automated_gateways',
+    details: { ...saved },
+  });
+
+  res.json({
+    ok: true,
+    automatedGatewayConfig: saved,
+    automatedGateways,
+  });
+};
+
+adminRouter.patch('/gateway-config', handleUpdateAutomatedGatewayConfig);
+adminRouter.post('/gateway-config', handleUpdateAutomatedGatewayConfig);
+
+adminRouter.patch('/payments/:id', (req, res) => {
+  const status = req.body?.status;
+  const adminNote =
+    typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+
+  if (!['verified', 'refunded', 'failed'].includes(status)) {
+    res.status(400).json({
+      error: 'Only verified, failed (reject), or refunded status transitions are permitted.',
+    });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id, user_id, plan_id, gateway, status, metadata_json FROM payments WHERE id = ?')
+    .get(req.params.id) as
+    | {
+        id: string;
+        user_id: string;
+        plan_id: string;
+        gateway: string;
+        status: string;
+        metadata_json: string;
+      }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'Payment record not found.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  let parsedMeta: Record<string, unknown> = {};
+  try {
+    const rawMeta = JSON.parse(existing.metadata_json || '{}');
+    if (rawMeta && typeof rawMeta === 'object') {
+      parsedMeta = rawMeta as Record<string, unknown>;
+    }
+  } catch {
+    parsedMeta = {};
+  }
+
+  if (status === 'verified') {
+    if (existing.gateway !== 'manual') {
+      res.status(400).json({
+        error: 'Only pending manual bKash / Nagad payments can be approved manually.',
+      });
+      return;
+    }
+    if (existing.status === 'verified') {
+      res.json({ ok: true, status: 'verified', activated: false });
+      return;
+    }
+    if (existing.status !== 'pending') {
+      res.status(409).json({
+        error: `Cannot approve payment in '${existing.status}' status.`,
+      });
+      return;
+    }
+
+    const activated = activateVerifiedSubscriptionPayment(existing.id);
+    if (!activated) {
+      res.status(500).json({ error: 'Failed to activate subscription for this payment.' });
+      return;
+    }
+
+    const updatedMeta = {
+      ...parsedMeta,
+      ...(adminNote ? { adminNote } : {}),
+      reviewedBy: req.authUser!.email,
+      reviewedAt: nowIso,
+    };
+    db.prepare('UPDATE payments SET metadata_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(updatedMeta),
+      nowIso,
+      existing.id
+    );
+
+    logAdminActivity({
+      adminUserId: req.authUser!.id,
+      action: 'approve_manual_payment',
+      targetType: 'payment',
+      targetId: existing.id,
+      details: {
+        userId: existing.user_id,
+        planId: existing.plan_id,
+        trxId: parsedMeta.trxId ?? null,
+        method: parsedMeta.manualMethod ?? 'manual',
+        adminNote: adminNote || undefined,
+      },
+    });
+
+    res.json({ ok: true, status: 'verified', activated: true });
+    return;
+  }
+
+  if (status === 'failed' && existing.status === 'verified') {
+    res.status(409).json({
+      error: 'Already verified payments cannot be rejected. Mark as refunded instead.',
+    });
+    return;
+  }
+
+  const updatedMeta = {
+    ...parsedMeta,
+    ...(adminNote ? { adminNote } : {}),
+    reviewedBy: req.authUser!.email,
+    reviewedAt: nowIso,
+  };
+  db.prepare('UPDATE payments SET status = ?, metadata_json = ?, updated_at = ? WHERE id = ?').run(
+    status,
+    JSON.stringify(updatedMeta),
+    nowIso,
+    existing.id
+  );
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: status === 'failed' && existing.gateway === 'manual' ? 'reject_manual_payment' : 'update_payment_status',
+    targetType: 'payment',
+    targetId: existing.id,
+    details: { status, adminNote: adminNote || undefined },
+  });
+  res.json({ ok: true, status });
+});
+
+adminRouter.get('/usage-logs', (req, res) => {
+  const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+  const rawLimit = Number.parseInt(String(req.query.limit ?? '150'), 10);
+  const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(500, rawLimit)) : 150;
+
+  let sql = `
+    SELECT u.*, usr.email as user_email, m.display_name as model_name
+    FROM usage_logs u
+    JOIN users usr ON usr.id = u.user_id
+    LEFT JOIN ai_models m ON m.id = u.model_id
+    WHERE 1=1
+  `;
+  const params: unknown[] = [];
+  if (statusFilter === 'success' || statusFilter === 'error') {
+    sql += ' AND u.status = ?';
+    params.push(statusFilter);
+  }
+  if (search) {
+    sql += ' AND (usr.email LIKE ? OR COALESCE(m.display_name, u.model_id) LIKE ? OR u.mode LIKE ?)';
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  sql += ' ORDER BY u.created_at DESC LIMIT ?';
+  params.push(limit);
+
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+
+  res.json({
+    logs: rows.map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      userEmail: String(r.user_email),
+      conversationId: r.conversation_id ? String(r.conversation_id) : null,
+      modelId: String(r.model_id),
+      modelName: String(r.model_name ?? r.model_id),
+      providerSlug: String(r.provider_slug),
+      mode: String(r.mode),
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      creditsUsed: Number(r.credits_used),
+      estimatedCostUsd: Number(r.estimated_cost_usd),
+      latencyMs: Number(r.latency_ms),
+      status: String(r.status),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: String(r.created_at),
+    })),
+  });
+});
+
+// 7. System Settings, Admin Security & Activity Logs
+adminRouter.get('/settings', (req, res) => {
+  const raw = getSystemSettings();
+  const logs = db
+    .prepare(
+      `SELECT l.*, u.email as admin_email
+       FROM admin_activity_logs l
+       JOIN users u ON u.id = l.admin_user_id
+       ORDER BY l.created_at DESC
+       LIMIT 60`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const secEvents = db
+    .prepare(
+      `SELECT id, event_type, email_masked, ip_address, success, details, created_at
+       FROM admin_security_events
+       ORDER BY created_at DESC
+       LIMIT 40`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const totpRow = db
+    .prepare('SELECT totp_enabled FROM users WHERE id = ?')
+    .get(req.authUser!.id) as { totp_enabled: number } | undefined;
+
+  const activeSessions = (
+    db
+      .prepare('SELECT COUNT(*) as c FROM sessions WHERE user_id = ? AND expires_at > ?')
+      .get(req.authUser!.id, new Date().toISOString()) as { c: number }
+  ).c;
+
+  const runtime = getRuntimeConfig();
+
+  res.json({
+    settings: {
+      siteName: raw.siteName || 'SostaAI',
+      tagline: raw.tagline || 'One Workspace. Multiple AI Models.',
+      supportEmail: raw.supportEmail || 'support@sostaai.com',
+      allowRegistration: raw.allowRegistration !== 'false',
+      defaultFreeCredits: Number(raw.defaultFreeCredits || 250000),
+      ...runtime,
+      adminGoogleOnly: raw.adminGoogleOnly === 'true',
+      adminPortalPath: getActiveAdminPortalPath(),
+      manualPayment: getManualPaymentConfig(),
+    },
+    security: {
+      totpEnabled: totpRow?.totp_enabled === 1,
+      accessPinConfigured: isAdminAccessPinRequired(),
+      activeAdminSessions: activeSessions,
+      sessionTimeoutHours: 4,
+    },
+    securityEvents: secEvents.map((e) => ({
+      id: String(e.id),
+      eventType: String(e.event_type),
+      emailMasked: String(e.email_masked || '—'),
+      ipAddress: String(e.ip_address || 'unknown'),
+      success: Boolean(e.success),
+      details: String(e.details || ''),
+      createdAt: String(e.created_at),
+    })),
+    activityLogs: logs.map((l) => ({
+      id: String(l.id),
+      adminUserId: String(l.admin_user_id),
+      adminEmail: String(l.admin_email),
+      action: String(l.action),
+      targetType: String(l.target_type),
+      targetId: String(l.target_id),
+      details: JSON.parse(String(l.details_json || '{}')),
+      createdAt: String(l.created_at),
+    })),
+  });
+});
+
+const settingsSchema = z.object({
+  siteName: z.string().min(2).max(60),
+  tagline: z.string().min(4).max(160),
+  supportEmail: z.string().email(),
+  allowRegistration: z.boolean(),
+  defaultFreeCredits: z.number().int().min(0).max(10_000_000),
+  maintenanceMode: z.boolean(),
+  maintenanceMessage: z.string().max(400).optional(),
+  announcementEnabled: z.boolean().optional(),
+  announcementText: z.string().max(240).optional(),
+  guestChatEnabled: z.boolean().optional(),
+  guestChatLimit: z.number().int().min(0).max(100).optional(),
+  voiceChatEnabled: z.boolean().optional(),
+  imageStudioEnabled: z.boolean().optional(),
+  videoStudioEnabled: z.boolean().optional(),
+  fileUploadEnabled: z.boolean().optional(),
+  defaultNewUserModelId: z.string().min(1).max(120).optional(),
+  globalSystemPrompt: z.string().max(2000).optional(),
+  adminGoogleOnly: z.boolean().optional(),
+  adminPortalPath: z.string().min(4).max(48).optional(),
+});
+
+adminRouter.patch('/settings', (req, res) => {
+  const parsed = settingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid system settings.' });
+    return;
+  }
+
+  let validatedPortalPath: string | undefined;
+  if (parsed.data.adminPortalPath !== undefined) {
+    const pathCheck = normalizeAdminPortalPath(parsed.data.adminPortalPath);
+    if (!pathCheck.valid) {
+      res.status(400).json({ error: pathCheck.error });
+      return;
+    }
+    validatedPortalPath = pathCheck.normalized;
+  }
+
+  const nowIso = new Date().toISOString();
+  const upsert = db.prepare(
+    'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  );
+  const d = parsed.data;
+  const tx = db.transaction(() => {
+    upsert.run('siteName', d.siteName.trim(), nowIso);
+    upsert.run('tagline', d.tagline.trim(), nowIso);
+    upsert.run('supportEmail', d.supportEmail.trim(), nowIso);
+    upsert.run('allowRegistration', String(d.allowRegistration), nowIso);
+    upsert.run('defaultFreeCredits', String(d.defaultFreeCredits), nowIso);
+    upsert.run('maintenanceMode', String(d.maintenanceMode), nowIso);
+    if (d.maintenanceMessage !== undefined) {
+      upsert.run('maintenanceMessage', d.maintenanceMessage.trim(), nowIso);
+    }
+    if (typeof d.announcementEnabled === 'boolean') {
+      upsert.run('announcementEnabled', String(d.announcementEnabled), nowIso);
+    }
+    if (d.announcementText !== undefined) {
+      upsert.run('announcementText', d.announcementText.trim(), nowIso);
+    }
+    if (typeof d.guestChatEnabled === 'boolean') {
+      upsert.run('guestChatEnabled', String(d.guestChatEnabled), nowIso);
+    }
+    if (typeof d.guestChatLimit === 'number') {
+      upsert.run('guestChatLimit', String(d.guestChatLimit), nowIso);
+    }
+    if (typeof d.voiceChatEnabled === 'boolean') {
+      upsert.run('voiceChatEnabled', String(d.voiceChatEnabled), nowIso);
+    }
+    if (typeof d.imageStudioEnabled === 'boolean') {
+      upsert.run('imageStudioEnabled', String(d.imageStudioEnabled), nowIso);
+    }
+    if (typeof d.videoStudioEnabled === 'boolean') {
+      upsert.run('videoStudioEnabled', String(d.videoStudioEnabled), nowIso);
+    }
+    if (typeof d.fileUploadEnabled === 'boolean') {
+      upsert.run('fileUploadEnabled', String(d.fileUploadEnabled), nowIso);
+    }
+    if (d.defaultNewUserModelId !== undefined) {
+      upsert.run('defaultNewUserModelId', d.defaultNewUserModelId.trim(), nowIso);
+    }
+    if (d.globalSystemPrompt !== undefined) {
+      upsert.run('globalSystemPrompt', d.globalSystemPrompt.trim(), nowIso);
+    }
+    if (typeof d.adminGoogleOnly === 'boolean') {
+      upsert.run('adminGoogleOnly', String(d.adminGoogleOnly), nowIso);
+    }
+    if (validatedPortalPath) {
+      upsert.run('adminPortalPath', validatedPortalPath, nowIso);
+    }
+  });
+  tx();
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: 'update_system_settings',
+    targetType: 'system_settings',
+    targetId: 'global',
+    details: { ...d, ...(validatedPortalPath ? { adminPortalPath: validatedPortalPath } : {}) },
+  });
+  res.json({ ok: true, adminPortalPath: validatedPortalPath ?? getActiveAdminPortalPath() });
+});
+
+// 8. Admin 2FA (TOTP Authenticator) & Session Revocation
+adminRouter.post('/security/totp/setup', (req, res) => {
+  const secret = generateTotpSecret();
+  const settings = getSystemSettings();
+  const issuer = settings.siteName || 'SostaAI';
+  db.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0, updated_at = ? WHERE id = ?').run(
+    secret,
+    new Date().toISOString(),
+    req.authUser!.id
+  );
+  const otpauthUri = buildTotpUri({
+    secret,
+    accountName: req.authUser!.email,
+    issuer: `${issuer} Admin`,
+  });
+  res.json({ secret, otpauthUri });
+});
+
+adminRouter.post('/security/totp/enable', (req, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const row = db
+    .prepare('SELECT totp_secret FROM users WHERE id = ?')
+    .get(req.authUser!.id) as { totp_secret: string | null } | undefined;
+  if (!row?.totp_secret) {
+    res.status(400).json({ error: 'Start 2FA setup first to generate an authenticator secret.' });
+    return;
+  }
+  if (!verifyTotpCode(row.totp_secret, code)) {
+    res.status(400).json({ error: 'Invalid 6-digit code. Check your Authenticator app and try again.' });
+    return;
+  }
+  db.prepare('UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    req.authUser!.id
+  );
+  logAdminSecurityEvent({
+    eventType: 'admin_2fa_enabled',
+    email: req.authUser!.email,
+    ip: req.ip || req.socket.remoteAddress || 'unknown',
+    success: true,
+    details: 'TOTP Authenticator 2FA enabled',
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.post('/security/totp/disable', (req, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const row = db
+    .prepare('SELECT totp_secret, totp_enabled FROM users WHERE id = ?')
+    .get(req.authUser!.id) as { totp_secret: string | null; totp_enabled: number } | undefined;
+  if (row?.totp_enabled === 1 && row.totp_secret && !verifyTotpCode(row.totp_secret, code)) {
+    res.status(400).json({ error: 'Enter a valid 6-digit code from your Authenticator app to disable 2FA.' });
+    return;
+  }
+  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, updated_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    req.authUser!.id
+  );
+  logAdminSecurityEvent({
+    eventType: 'admin_2fa_disabled',
+    email: req.authUser!.email,
+    ip: req.ip || req.socket.remoteAddress || 'unknown',
+    success: true,
+    details: 'TOTP Authenticator 2FA disabled',
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.post('/security/revoke-sessions', (req, res) => {
+  const revokedCount = revokeUserSessions(req.authUser!.id, req.sessionTokenHash);
+  logAdminSecurityEvent({
+    eventType: 'admin_sessions_revoked',
+    email: req.authUser!.email,
+    ip: req.ip || req.socket.remoteAddress || 'unknown',
+    success: true,
+    details: `Revoked ${revokedCount} other active admin session(s)`,
+  });
+  res.json({ ok: true, revokedCount });
+});

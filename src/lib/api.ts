@@ -1,0 +1,1185 @@
+import type {
+  AIModelRecord,
+  AIProviderRecord,
+  AdminActivityLogRecord,
+  AdminSecurityEventRecord,
+  AttachmentPayload,
+  AutomatedGatewayConfig,
+  BillingCycle,
+  ChatMessage,
+  Conversation,
+  CreditTransactionRecord,
+  GatewayStatusInfo,
+  ImageAspectRatio,
+  ImageResolution,
+  ManualPaymentConfig,
+  ManualPaymentMethod,
+  MediaGalleryItem,
+  PaymentRecord,
+  ProjectRecord,
+  PromoCampaignConfig,
+  RuntimeConfigMap,
+  SubscriptionPlanRecord,
+  SubscriptionRecord,
+  SystemSettingsMap,
+  UsageLogRecord,
+  UserProfile,
+  WorkspaceMode,
+} from '../../shared/types';
+import {
+  formatProxyRecoveryError,
+  shouldRetryRedirectedMutation,
+} from './apiRetryUtils';
+
+// Hold optional Bearer token and session flag strictly in JS memory; server also maintains an HttpOnly session cookie
+let authToken: string | null = null;
+let hasActiveSession = false;
+let googleSignInDepth = 0;
+let onUnauthorizedHandler: ((message: string) => void) | null = null;
+const guestClientId: string =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : 'guest-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+export function beginGoogleSignInFlow(): void {
+  googleSignInDepth += 1;
+}
+
+export function endGoogleSignInFlow(): void {
+  googleSignInDepth = Math.max(0, googleSignInDepth - 1);
+}
+
+export function isGoogleSignInInProgress(): boolean {
+  return googleSignInDepth > 0;
+}
+
+export function setAuthToken(token: string | null): void {
+  authToken = token;
+  hasActiveSession = Boolean(token);
+}
+
+export function setSessionActive(active: boolean): void {
+  hasActiveSession = active;
+  if (!active) {
+    authToken = null;
+  }
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function isSessionActive(): boolean {
+  return hasActiveSession;
+}
+
+export function setOnUnauthorizedHandler(handler: ((message: string) => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
+const CREDENTIAL_CHECK_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/admin-login',
+  '/api/auth/firebase',
+  '/api/auth/phone-login',
+  '/api/auth/change-password',
+  '/api/auth/password-reset/confirm',
+  '/api/auth/otp/verify',
+]);
+
+function handleSessionExpiredIfApplicable(
+  path: string,
+  status: number,
+  message: string,
+  code?: string,
+  silentAuth?: boolean
+): void {
+  if (silentAuth) return;
+  if (
+    status === 401 &&
+    (authToken || hasActiveSession) &&
+    !CREDENTIAL_CHECK_PATHS.has(path) &&
+    (!code || code === 'SESSION_INVALID')
+  ) {
+    authToken = null;
+    hasActiveSession = false;
+    onUnauthorizedHandler?.(message);
+  }
+}
+
+async function warmUpProxySession(signal?: AbortSignal | null): Promise<void> {
+  try {
+    await fetch('/api/health', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: signal ?? undefined,
+    });
+  } catch {
+    // Ignore warmup failures and let the retry report the real network/API error
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit & { silentAuth?: boolean } = {}
+): Promise<T> {
+  const { silentAuth, ...fetchInit } = init;
+  const method = (fetchInit.method || 'GET').toUpperCase();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = new Headers(fetchInit.headers);
+    if (!headers.has('Content-Type') && fetchInit.body && typeof fetchInit.body === 'string') {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    headers.set('X-Guest-Id', guestClientId);
+
+    const res = await fetch(path, {
+      ...fetchInit,
+      credentials: 'include',
+      cache: 'no-store',
+      headers,
+    });
+    const text = await res.text();
+    let data: unknown = {};
+    let jsonParseFailed = false;
+    let isHtmlResponse = false;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      jsonParseFailed = true;
+      isHtmlResponse = /^\s*<!doctype|^\s*<html/i.test(text);
+      data = {
+        error: isHtmlResponse
+          ? 'Unexpected server response. Please refresh the page and try again.'
+          : text || `Request failed with status ${res.status}`,
+      };
+    }
+
+    if (!res.ok || (jsonParseFailed && text.trim().length > 0)) {
+      const errObj = data as { error?: string; message?: string; code?: string };
+      const rawErrMsg =
+        errObj.error ||
+        errObj.message ||
+        (jsonParseFailed
+          ? 'Unexpected server response. Please refresh the page and try again.'
+          : `HTTP ${res.status}`);
+
+      if (
+        attempt === 0 &&
+        shouldRetryRedirectedMutation({
+          method,
+          status: res.status,
+          redirected: res.redirected,
+          contentType: res.headers.get('content-type'),
+          errorCode: errObj.code,
+          errorMessage: rawErrMsg,
+          isHtmlResponse,
+        })
+      ) {
+        await warmUpProxySession(fetchInit.signal);
+        continue;
+      }
+
+      const errMsg = formatProxyRecoveryError(rawErrMsg, errObj.code, isHtmlResponse);
+      if (!res.ok) {
+        handleSessionExpiredIfApplicable(path, res.status, errMsg, errObj.code, silentAuth);
+      }
+      const err = new Error(errMsg);
+      (err as Error & { status?: number; payload?: unknown }).status = res.status;
+      (err as Error & { status?: number; payload?: unknown }).payload = data;
+      throw err;
+    }
+
+    return data as T;
+  }
+
+  throw new Error('Request failed. Please try again.');
+}
+
+export const api = {
+  getPublicCatalog: () =>
+    requestJson<{
+      plans: SubscriptionPlanRecord[];
+      models: AIModelRecord[];
+      branding: { siteName: string; tagline: string; supportEmail: string };
+      runtimeConfig?: RuntimeConfigMap;
+      bdtRate?: number;
+    }>('/api/public/catalog'),
+
+  getGuestStatus: () =>
+    requestJson<{
+      allowed: boolean;
+      used: number;
+      remaining: number;
+      limit: number;
+    }>('/api/chat/guest-status'),
+
+  checkPortalAccess: (path: string) =>
+    requestJson<{ allowed: boolean }>(`/api/auth/portal-access?path=${encodeURIComponent(path)}`),
+
+  getBootstrapStatus: () =>
+    requestJson<{
+      hasAdmin: boolean;
+      canClaimAdmin: boolean;
+      ownerAdminExists?: boolean;
+      requiresEnvPasscode: boolean;
+      requiresAccessPin?: boolean;
+    }>('/api/auth/bootstrap-status'),
+
+  claimAdmin: (payload: {
+    name: string;
+    email: string;
+    password: string;
+    bootstrapPasscode?: string;
+    accessPin?: string;
+  }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/claim-admin', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAuthProviders: () =>
+    requestJson<{
+      googleConfigured: boolean;
+      phoneEnabled: boolean;
+      emailEnabled: boolean;
+      emailOtpConfigured?: boolean;
+      phoneOtpConfigured?: boolean;
+    }>('/api/auth/providers'),
+
+  requestOtp: (payload: { channel: 'email' | 'phone'; target: string }) =>
+    requestJson<{
+      challengeId: string;
+      normalizedTarget: string;
+      exists: boolean;
+      expiresInSeconds: number;
+    }>('/api/auth/otp/request', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  verifyOtp: (payload: {
+    challengeId: string;
+    channel: 'email' | 'phone';
+    target: string;
+    code: string;
+    name?: string;
+  }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  identifyAuth: (payload: { email?: string; phone?: string }) =>
+    requestJson<{ exists: boolean; method: 'email' | 'phone'; normalizedPhone?: string }>(
+      '/api/auth/identify',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  register: (payload: { name: string; email: string; password: string }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (payload: { email: string; password: string }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminLogin: (payload: {
+    email: string;
+    password: string;
+    totpCode?: string;
+    accessPin?: string;
+  }) =>
+    requestJson<
+      | { requiresTotp: true }
+      | { token: string; expiresAt: string; user: UserProfile; requiresTotp?: false }
+    >('/api/auth/admin-login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  phoneRegister: (payload: { name: string; phone: string; password: string }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/phone-register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  phoneLogin: (payload: { phone: string; password: string }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>('/api/auth/phone-login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  firebaseLogin: (payload: {
+    idToken: string;
+    adminPortal?: boolean;
+    accessPin?: string;
+    totpCode?: string;
+  }) =>
+    requestJson<
+      | { requiresTotp: true }
+      | { token: string; expiresAt: string; user: UserProfile; requiresTotp?: false }
+    >('/api/auth/firebase', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST', silentAuth: true }),
+
+  me: (options?: { silentAuth?: boolean }) =>
+    requestJson<{ user: UserProfile | null; authenticated?: boolean }>('/api/auth/me', {
+      silentAuth: options?.silentAuth,
+    }),
+
+  updateProfile: (payload: { name?: string; defaultModelId?: string }) =>
+    requestJson<{ user: UserProfile }>('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    requestJson<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  setAdminPassword: (payload: { newPassword: string }) =>
+    requestJson<{ ok: boolean; revokedSessions?: number }>('/api/auth/set-admin-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  requestPasswordReset: (payload: { channel: 'email' | 'phone'; target: string }) =>
+    requestJson<{
+      challengeId: string;
+      normalizedTarget: string;
+      expiresInSeconds: number;
+    }>('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  confirmPasswordReset: (payload: {
+    channel: 'email' | 'phone';
+    target: string;
+    challengeId: string;
+    code: string;
+    newPassword: string;
+  }) =>
+    requestJson<{ token: string; expiresAt: string; user: UserProfile }>(
+      '/api/auth/password-reset/confirm',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  exportAccountData: () => requestJson<Record<string, unknown>>('/api/auth/account/export'),
+
+  deleteAccount: () =>
+    requestJson<{ ok: boolean }>('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ confirmation: 'DELETE' }),
+    }),
+
+  extractFileText: (payload: { fileName: string; mimeType: string; dataBase64: string }) =>
+    requestJson<{
+      text: string;
+      pageCount: number | null;
+      truncated: boolean;
+      detectedType: 'pdf' | 'docx' | 'text';
+      sizeBytes: number;
+    }>('/api/files/extract', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  transcribeVoice: (payload: { audioBase64: string; mimeType?: string }) =>
+    requestJson<{
+      transcript: string;
+      detectedLanguage: string;
+      languageLabel: string;
+      locale: string;
+    }>('/api/voice/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  synthesizeVoiceSpeech: (payload: {
+    text: string;
+    voiceName?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+  }) =>
+    requestJson<{
+      audioBase64: string;
+      mimeType: string;
+    }>('/api/voice/speak', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getModels: () => requestJson<{ models: AIModelRecord[] }>('/api/models'),
+
+  getProjects: () => requestJson<{ projects: ProjectRecord[] }>('/api/projects'),
+
+  createProject: (payload: { name: string }) =>
+    requestJson<{ project: ProjectRecord }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProject: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getConversations: (params?: { q?: string; saved?: boolean; projectId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.saved) qs.set('saved', '1');
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ conversations: Conversation[] }>(`/api/conversations${suffix}`);
+  },
+
+  createConversation: (payload: {
+    title?: string;
+    mode: WorkspaceMode;
+    modelId?: string;
+    projectId?: string | null;
+  }) =>
+    requestJson<{ conversation: Conversation }>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getConversation: (id: string) =>
+    requestJson<{ conversation: Conversation; messages: ChatMessage[] }>(
+      `/api/conversations/${encodeURIComponent(id)}`
+    ),
+
+  updateConversation: (
+    id: string,
+    payload: {
+      title?: string;
+      isSaved?: boolean;
+      isPinned?: boolean;
+      projectId?: string | null;
+      modelId?: string;
+    }
+  ) =>
+    requestJson<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteConversation: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  generateImage: (
+    payload: {
+      prompt: string;
+      modelId: string;
+      aspectRatio: ImageAspectRatio;
+      imageSize?: ImageResolution;
+      referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      useGoogleSearch?: boolean;
+      idempotencyKey?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
+    requestJson<{
+      id?: string;
+      createdAt?: string;
+      modelName?: string;
+      imageDataUrl: string;
+      revisedPrompt?: string;
+      creditsUsed: number;
+      creditsBalance: number;
+      latencyMs: number;
+    }>('/api/images/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    }),
+
+  enhanceVideoPrompt: (payload: {
+    prompt: string;
+    style?: string;
+    camera?: string;
+    motionIntensity?: 'subtle' | 'normal' | 'dynamic';
+    aspectRatio?: '16:9' | '9:16';
+  }) =>
+    requestJson<{ enhancedPrompt: string }>('/api/videos/enhance-prompt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateVideo: (
+    payload: {
+      prompt: string;
+      modelId: string;
+      aspectRatio: '16:9' | '9:16';
+      duration: '5s' | '8s' | '10s' | '15s';
+      resolution: '360p' | '720p' | '1080p';
+      referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      endFrameImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
+      previousInteractionId?: string;
+      idempotencyKey?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
+    requestJson<{
+      id?: string;
+      createdAt?: string;
+      modelName?: string;
+      duration?: string;
+      videoDataUrl: string;
+      mimeType: string;
+      interactionId: string;
+      creditsUsed: number;
+      creditsBalance: number;
+      latencyMs: number;
+    }>('/api/videos/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    }),
+
+  getMediaGallery: (kind?: 'image' | 'video') => {
+    const suffix = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+    return requestJson<{ items: MediaGalleryItem[] }>(`/api/media/gallery${suffix}`);
+  },
+
+  deleteMediaGalleryItem: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/media/gallery/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getUsage: () =>
+    requestJson<{
+      user: UserProfile;
+      totals: { totalRequests: number; totalTokens: number; totalCreditsUsed: number };
+      usageLogs: UsageLogRecord[];
+      transactions: CreditTransactionRecord[];
+    }>('/api/usage'),
+
+  getBilling: () =>
+    requestJson<{
+      user: UserProfile;
+      plans: SubscriptionPlanRecord[];
+      gateways: GatewayStatusInfo[];
+      manualPayment?: ManualPaymentConfig;
+      promoCampaign?: PromoCampaignConfig;
+      subscription: SubscriptionRecord | null;
+      payments: PaymentRecord[];
+    }>('/api/billing'),
+
+  initiateCheckout: (payload: {
+    planId: string;
+    billingCycle: BillingCycle;
+    gateway: 'stripe' | 'sslcommerz' | 'bkash';
+  }) =>
+    requestJson<{
+      paymentId?: string;
+      status: string;
+      checkoutUrl?: string;
+      message: string;
+      missingEnvVars?: string[];
+      user?: UserProfile;
+    }>('/api/payments/checkout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  submitManualPayment: (payload: {
+    planId: string;
+    billingCycle: BillingCycle;
+    method: ManualPaymentMethod;
+    senderNumber: string;
+    trxId: string;
+    note?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      message: string;
+      payment: PaymentRecord;
+    }>('/api/payments/manual/submit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  cancelSubscription: () =>
+    requestJson<{ ok: boolean; user: UserProfile }>('/api/subscriptions/cancel', {
+      method: 'POST',
+    }),
+
+  // Admin API
+  adminOverview: () =>
+    requestJson<{
+      kpis: {
+        totalUsers: number;
+        activeUsers: number;
+        suspendedUsers: number;
+        activeSubscriptions: number;
+        totalRequests: number;
+        totalTokens: number;
+        totalCreditsUsed: number;
+        totalProviderCostUsd: number;
+        totalRevenueUsd: number;
+        totalRefundedUsd: number;
+        netProfitEstimateUsd: number;
+      };
+      dailyUsage: Array<{
+        day: string;
+        requests: number;
+        credits: number;
+        tokens: number;
+        cost_usd: number;
+      }>;
+      modelBreakdown: Array<{
+        model_id: string;
+        model_name: string;
+        provider_slug: string;
+        requests: number;
+        credits: number;
+        cost_usd: number;
+        avg_latency_ms: number;
+      }>;
+    }>('/api/admin/overview'),
+
+  adminUsers: (params?: { q?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{
+      users: Array<{
+        id: string;
+        email: string;
+        name: string;
+        role: 'user' | 'admin';
+        status: 'active' | 'suspended';
+        creditsBalance: number;
+        planId: string;
+        planName: string;
+        billingCycle: BillingCycle;
+        cycleRenewsAt: string;
+        requestCount: number;
+        createdAt: string;
+      }>;
+    }>(`/api/admin/users${suffix}`);
+  },
+
+  adminUpdateUser: (
+    id: string,
+    payload: {
+      name?: string;
+      role?: 'user' | 'admin';
+      status?: 'active' | 'suspended';
+      planId?: string;
+      grantPlanCredits?: boolean;
+      creditDelta?: number;
+      creditReason?: string;
+    }
+  ) =>
+    requestJson<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUserUsage: (id: string) =>
+    requestJson<{ logs: UsageLogRecord[]; transactions: CreditTransactionRecord[] }>(
+      `/api/admin/users/${encodeURIComponent(id)}/usage`
+    ),
+
+  adminRevokeUserSessions: (id: string) =>
+    requestJson<{ ok: boolean; revokedCount: number }>(
+      `/api/admin/users/${encodeURIComponent(id)}/revoke-sessions`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  adminDeleteUser: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminProviders: () => requestJson<{ providers: AIProviderRecord[] }>('/api/admin/providers'),
+
+  adminUpdateProvider: (
+    id: string,
+    payload: Partial<Pick<AIProviderRecord, 'isActive' | 'baseUrl' | 'timeoutMs' | 'maxRetries' | 'rateLimitRpm'>>
+  ) =>
+    requestJson<{ ok: boolean }>(`/api/admin/providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminTestProvider: (id: string) =>
+    requestJson<{ ok: boolean; latencyMs: number; message: string; status?: number }>(
+      `/api/admin/providers/${encodeURIComponent(id)}/test`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  adminModels: () =>
+    requestJson<{
+      models: AIModelRecord[];
+      providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+    }>('/api/admin/models'),
+
+  adminUpdateProviderFamilyVisibility: (
+    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude',
+    enabled: boolean
+  ) =>
+    requestJson<{
+      ok: boolean;
+      providerFamilyVisibility: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+    }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  adminBulkToggleFamilyModels: (
+    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude' | 'media',
+    isActive: boolean
+  ) =>
+    requestJson<{ ok: boolean; affectedCount: number }>(
+      `/api/admin/provider-families/${encodeURIComponent(familyId)}/models-toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ isActive }),
+      }
+    ),
+
+  adminCreateModel: (payload: Omit<AIModelRecord, 'id' | 'providerSlug' | 'providerName' | 'providerConfigured' | 'providerActive' | 'accessibleOnCurrentPlan'>) =>
+    requestJson<{ id: string }>('/api/admin/models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdateModel: (id: string, payload: Record<string, unknown>) =>
+    requestJson<{ ok: boolean }>(`/api/admin/models/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminDeleteModel: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/admin/models/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminPlans: () =>
+    requestJson<{
+      plans: SubscriptionPlanRecord[];
+      promoCampaign?: PromoCampaignConfig;
+      bdtRate?: number;
+    }>('/api/admin/plans'),
+
+  adminCreatePlan: (payload: Omit<SubscriptionPlanRecord, 'id' | 'updatedAt'>) =>
+    requestJson<{ id: string }>('/api/admin/plans', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdatePlan: (id: string, payload: Record<string, unknown>) =>
+    requestJson<{ ok: boolean }>(`/api/admin/plans/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminDeletePlan: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/admin/plans/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminUpdatePromoCampaign: (payload: PromoCampaignConfig) =>
+    requestJson<{ ok: boolean; promoCampaign: PromoCampaignConfig }>('/api/admin/promo-campaign', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminFinancials: () =>
+    requestJson<{
+      manualPayment?: ManualPaymentConfig;
+      automatedGatewayConfig?: AutomatedGatewayConfig;
+      automatedGateways?: GatewayStatusInfo[];
+      payments: PaymentRecord[];
+      subscriptions: SubscriptionRecord[];
+    }>('/api/admin/financials'),
+
+  adminUpdateManualPaymentConfig: (payload: ManualPaymentConfig) =>
+    requestJson<{ ok: boolean; manualPayment: ManualPaymentConfig }>(
+      '/api/admin/manual-payment-config',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  adminUpdateAutomatedGatewayConfig: (payload: AutomatedGatewayConfig) =>
+    requestJson<{
+      ok: boolean;
+      automatedGatewayConfig: AutomatedGatewayConfig;
+      automatedGateways: GatewayStatusInfo[];
+    }>('/api/admin/gateway-config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdatePayment: (
+    id: string,
+    status: 'verified' | 'refunded' | 'failed',
+    adminNote?: string
+  ) =>
+    requestJson<{ ok: boolean; status?: string; activated?: boolean }>(
+      `/api/admin/payments/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status, ...(adminNote ? { adminNote } : {}) }),
+      }
+    ),
+
+  adminUsageLogs: (params?: { q?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ logs: UsageLogRecord[] }>(`/api/admin/usage-logs${suffix}`);
+  },
+
+  adminSettings: () =>
+    requestJson<{
+      settings: SystemSettingsMap;
+      security: {
+        totpEnabled: boolean;
+        accessPinConfigured: boolean;
+        activeAdminSessions: number;
+        sessionTimeoutHours: number;
+      };
+      securityEvents: AdminSecurityEventRecord[];
+      activityLogs: AdminActivityLogRecord[];
+    }>('/api/admin/settings'),
+
+  adminUpdateSettings: (payload: SystemSettingsMap) =>
+    requestJson<{ ok: boolean; adminPortalPath?: string }>('/api/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminTotpSetup: () =>
+    requestJson<{ secret: string; otpauthUri: string }>('/api/admin/security/totp/setup', {
+      method: 'POST',
+    }),
+
+  adminTotpEnable: (code: string) =>
+    requestJson<{ ok: boolean }>('/api/admin/security/totp/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
+  adminTotpDisable: (code: string) =>
+    requestJson<{ ok: boolean }>('/api/admin/security/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
+  adminRevokeSessions: () =>
+    requestJson<{ ok: boolean; revokedCount: number }>('/api/admin/security/revoke-sessions', {
+      method: 'POST',
+    }),
+};
+
+export interface StreamChatCallbacks {
+  onMeta?: (meta: {
+    conversationId: string;
+    userMessageId: string | null;
+    modelId: string;
+    modelName: string;
+  }) => void;
+  onChunk: (deltaText: string) => void;
+  onDone: (summary: {
+    conversationId: string;
+    assistantMessageId: string;
+    inputTokens: number;
+    outputTokens: number;
+    creditsUsed: number;
+    creditsBalance: number;
+    latencyMs: number;
+  }) => void;
+  onError: (message: string) => void;
+}
+
+export async function streamChatRequest(
+  payload: {
+    conversationId?: string;
+    projectId?: string | null;
+    modelId: string;
+    mode: WorkspaceMode;
+    content: string;
+    modeOptions?: Record<string, string>;
+    attachments?: AttachmentPayload[];
+    idempotencyKey?: string;
+    replaceFromMessageId?: string;
+    regenerate?: boolean;
+    isVoiceMode?: boolean;
+  },
+  callbacks: StreamChatCallbacks,
+  signal: AbortSignal
+): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+
+  const doStreamFetch = () =>
+    fetch('/api/chat/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+  let res = await doStreamFetch();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const contentType = res.headers.get('content-type') || '';
+    const isHtml = /text\/html/i.test(contentType);
+    if (res.ok && !isHtml) {
+      break;
+    }
+
+    const rawText = await res.text().catch(() => '');
+    let errBody: { error?: string; code?: string } = {};
+    try {
+      errBody = rawText ? (JSON.parse(rawText) as { error?: string; code?: string }) : {};
+    } catch {
+      errBody = {};
+    }
+    const isHtmlBody = isHtml || /^\s*<!doctype|^\s*<html/i.test(rawText);
+    const rawErrMsg = errBody.error || `Request failed (${res.status})`;
+
+    if (
+      attempt === 0 &&
+      shouldRetryRedirectedMutation({
+        method: 'POST',
+        status: res.status,
+        redirected: res.redirected,
+        contentType,
+        errorCode: errBody.code,
+        errorMessage: rawErrMsg,
+        isHtmlResponse: isHtmlBody,
+      })
+    ) {
+      await warmUpProxySession(signal);
+      res = await doStreamFetch();
+      continue;
+    }
+
+    const errMsg = formatProxyRecoveryError(rawErrMsg, errBody.code, isHtmlBody);
+    handleSessionExpiredIfApplicable('/api/chat/stream', res.status, errMsg, errBody.code);
+    callbacks.onError(errMsg);
+    return;
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    callbacks.onError('Server did not return a stream.');
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let currentEvent = 'message';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (currentEvent === 'meta') {
+            callbacks.onMeta?.(parsed);
+          } else if (currentEvent === 'chunk') {
+            callbacks.onChunk(parsed.text || '');
+          } else if (currentEvent === 'done') {
+            callbacks.onDone(parsed);
+          } else if (currentEvent === 'error') {
+            callbacks.onError(parsed.error || 'AI generation error.');
+          }
+        } catch {
+          // Ignore malformed event chunk
+        }
+      }
+    }
+  }
+}
+
+export interface GuestStreamCallbacks {
+  onChunk: (deltaText: string) => void;
+  onDone: (summary: {
+    assistantMessageId: string;
+    inputTokens: number;
+    outputTokens: number;
+    latencyMs: number;
+    used: number;
+    remaining: number;
+    limit: number;
+    allowed: boolean;
+  }) => void;
+  onLimitReached: (message: string, quota: { used: number; remaining: number; limit: number }) => void;
+  onError: (message: string) => void;
+}
+
+export async function streamGuestChatRequest(
+  payload: {
+    content: string;
+    modelId?: string;
+    mode: 'chat' | 'writing' | 'coding';
+    modeOptions?: Record<string, string>;
+    isVoiceMode?: boolean;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  },
+  callbacks: GuestStreamCallbacks,
+  signal: AbortSignal
+): Promise<void> {
+  const doGuestFetch = () =>
+    fetch('/api/chat/guest-stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Guest-Id': guestClientId,
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+  let res = await doGuestFetch();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const contentType = res.headers.get('content-type') || '';
+    const isHtml = /text\/html/i.test(contentType);
+    if (res.ok && !isHtml) {
+      break;
+    }
+
+    const rawText = await res.text().catch(() => '');
+    let errBody: {
+      code?: string;
+      error?: string;
+      used?: number;
+      remaining?: number;
+      limit?: number;
+    } = {};
+    try {
+      errBody = rawText ? (JSON.parse(rawText) as typeof errBody) : {};
+    } catch {
+      errBody = {};
+    }
+    const isHtmlBody = isHtml || /^\s*<!doctype|^\s*<html/i.test(rawText);
+    const rawErrMsg = errBody.error || `Request failed (${res.status})`;
+
+    if (
+      attempt === 0 &&
+      shouldRetryRedirectedMutation({
+        method: 'POST',
+        status: res.status,
+        redirected: res.redirected,
+        contentType,
+        errorCode: errBody.code,
+        errorMessage: rawErrMsg,
+        isHtmlResponse: isHtmlBody,
+      })
+    ) {
+      await warmUpProxySession(signal);
+      res = await doGuestFetch();
+      continue;
+    }
+
+    if (res.status === 401 && errBody.code === 'GUEST_LIMIT_REACHED') {
+      callbacks.onLimitReached(
+        errBody.error || 'You have used all free guest chats. Log in or sign up to continue.',
+        {
+          used: errBody.used ?? 5,
+          remaining: errBody.remaining ?? 0,
+          limit: errBody.limit ?? 5,
+        }
+      );
+      return;
+    }
+
+    callbacks.onError(formatProxyRecoveryError(rawErrMsg, errBody.code, isHtmlBody));
+    return;
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    callbacks.onError('Server did not return a stream.');
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let currentEvent = 'message';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (currentEvent === 'chunk') {
+            callbacks.onChunk(parsed.text || '');
+          } else if (currentEvent === 'done') {
+            callbacks.onDone(parsed);
+          } else if (currentEvent === 'error') {
+            callbacks.onError(parsed.error || 'AI generation error.');
+          }
+        } catch {
+          // Ignore malformed event chunk
+        }
+      }
+    }
+  }
+}
+

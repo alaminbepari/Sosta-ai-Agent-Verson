@@ -1,0 +1,6 @@
+{
+  "name": "Zelora AI",
+  "description": "SostaAI — Affordable all-in-one AI workspace uniting GPT, Claude, Gemini, DeepSeek, Image Studio, and Video Studio with transparent credits, flexible plans, and local payment support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

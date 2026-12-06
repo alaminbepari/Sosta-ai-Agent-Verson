@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="msapplication-navbutton-color" content="#ffffff" />
+    <meta name="color-scheme" content="light" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="SostaAI" />
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('zelora_theme');
+          if (t === 'dark') {
+            var r = document.documentElement;
+            r.classList.add('dark');
+            r.style.colorScheme = 'dark';
+            r.style.backgroundColor = '#212121';
+            var m1 = document.querySelector('meta[name="theme-color"]');
+            if (m1) m1.setAttribute('content', '#212121');
+            var m2 = document.querySelector('meta[name="msapplication-navbutton-color"]');
+            if (m2) m2.setAttribute('content', '#212121');
+            var m3 = document.querySelector('meta[name="color-scheme"]');
+            if (m3) m3.setAttribute('content', 'dark');
+            var m4 = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+            if (m4) m4.setAttribute('content', 'black-translucent');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
+    <title>SostaAI — One Workspace. Multiple AI Models.</title>
+    <meta
+      name="description"
+      content="SostaAI — Affordable all-in-one AI workspace uniting GPT, Claude, Gemini, DeepSeek, Image Studio, and Video Studio with transparent credits, flexible plans, and local payment support."
+    />
+    <meta property="og:title" content="SostaAI — One Workspace. Multiple AI Models." />
+    <meta
+      property="og:description"
+      content="Access top AI chat models, Image Studio, and Video Studio from one fast, affordable workspace with transparent credits and instant billing."
+    />
+    <meta property="og:image" content="/pwa-512x512.png" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-white text-[#0D0D0D] dark:bg-[#212121] dark:text-[#ECECEC] antialiased selection:bg-[#4F6BFF]/20 selection:text-inherit">
+    <div id="root">
+      <div class="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]">
+        <img src="/pwa-192x192.png" alt="SostaAI" class="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]" referrerpolicy="no-referrer" />
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  isBrowserOffline,
+  isFirestoreOfflineError,
+  isFirestorePermissionError,
+  normalizeUsageLogMode,
+  shouldReportFirestoreError,
+} from './firestoreErrorUtils.ts';
+
+test('isFirestoreOfflineError detects client-offline and unavailable errors', () => {
+  assert.equal(
+    isFirestoreOfflineError(new Error('Failed to get document because the client is offline.')),
+    true
+  );
+  assert.equal(
+    isFirestoreOfflineError({
+      code: 'unavailable',
+      message: 'Could not reach Cloud Firestore backend. Backend didn\'t respond within 10 seconds.',
+    }),
+    true
+  );
+  assert.equal(
+    isFirestoreOfflineError({
+      code: 'deadline-exceeded',
+      message: 'Request timed out',
+    }),
+    true
+  );
+});
+
+test('isFirestorePermissionError always wins and is always reported', () => {
+  const permErr = {
+    code: 'permission-denied',
+    message: 'Missing or insufficient permissions.',
+  };
+  assert.equal(isFirestorePermissionError(permErr), true);
+  assert.equal(isFirestoreOfflineError(permErr), false);
+  assert.equal(shouldReportFirestoreError(permErr), true);
+
+  const rawPermErr = new Error('FirebaseError: Missing or insufficient permissions.');
+  assert.equal(isFirestorePermissionError(rawPermErr), true);
+  assert.equal(shouldReportFirestoreError(rawPermErr), true);
+});
+
+test('shouldReportFirestoreError suppresses transient offline errors but reports unknown errors', () => {
+  assert.equal(
+    shouldReportFirestoreError(new Error('Failed to get document because the client is offline.')),
+    false
+  );
+  assert.equal(
+    shouldReportFirestoreError({ code: 'invalid-argument', message: 'Unsupported field value: undefined' }),
+    true
+  );
+  assert.equal(shouldReportFirestoreError(new Error('Unexpected schema mismatch')), true);
+});
+
+test('isBrowserOffline checks navigator.onLine safely', () => {
+  assert.equal(isBrowserOffline({ onLine: false }), true);
+  assert.equal(isBrowserOffline({ onLine: true }), false);
+  assert.equal(isBrowserOffline({}), false);
+  assert.equal(isBrowserOffline(null), false);
+});
+
+test('normalizeUsageLogMode enforces allowed Firestore usageLog modes', () => {
+  assert.equal(normalizeUsageLogMode('chat'), 'chat');
+  assert.equal(normalizeUsageLogMode('CODING'), 'coding');
+  assert.equal(normalizeUsageLogMode('image'), 'image');
+  assert.equal(normalizeUsageLogMode('video'), 'video');
+  assert.equal(normalizeUsageLogMode('unknown-mode'), 'chat');
+  assert.equal(normalizeUsageLogMode(undefined), 'chat');
+});
