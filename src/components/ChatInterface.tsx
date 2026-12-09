@@ -45,11 +45,13 @@ import type {
   AgentStepEvent,
   CodingAgentMode,
 } from '../../shared/agentPipeline';
+import type { UnifiedCapabilityMode } from '../../shared/unifiedChatIntent';
 import type {
   AIModelRecord,
   AttachmentPayload,
   ChatMessage,
   Conversation,
+  GeneratedMediaItem,
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
@@ -157,12 +159,24 @@ const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: strin
   },
 };
 
-const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: string }>> = {
+const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: string; capability?: UnifiedCapabilityMode }>> = {
   chat: [
-    { label: 'Summarize a topic', prompt: 'Explain how modern AI models work in 5 simple bullet points.' },
-    { label: 'Draft an email', prompt: 'Write a concise, polite follow-up email to a client after a product demo.' },
-    { label: 'Brainstorm ideas', prompt: 'Give me 5 practical SaaS startup ideas for small businesses in 2026.' },
-    { label: 'Plan my week', prompt: 'Create a focused weekly productivity schedule for a solo developer.' },
+    {
+      label: 'Build an app',
+      prompt: 'Build a sleek interactive expense tracker app with add/delete and category filter.',
+      capability: 'coding',
+    },
+    {
+      label: 'Create an image',
+      prompt: 'Generate a modern minimalist tech logo and futuristic workspace illustration in 16:9.',
+      capability: 'image',
+    },
+    {
+      label: 'Create a video',
+      prompt: 'Generate a 5s 16:9 cinematic video of golden sunset waves crashing on a calm beach.',
+      capability: 'video',
+    },
+    { label: 'Research & summarize', prompt: 'Explain how modern AI agents work in 5 crisp bullet points.' },
   ],
   writing: [
     { label: 'Product launch post', prompt: 'Write an engaging LinkedIn announcement for launching a new AI workspace.' },
@@ -312,8 +326,10 @@ export function ChatInterface({
   const [writingFormat, setWritingFormat] = useState('Article / Memo');
   const [writingAudience, setWritingAudience] = useState('General Readers');
   const [codingAgentMode, setCodingAgentMode] = useState<CodingAgentMode>('trio');
+  const [chatCapability, setChatCapability] = useState<UnifiedCapabilityMode>('auto');
   const [agentStages, setAgentStages] = useState<AgentStageEvent[]>([]);
   const [agentSteps, setAgentSteps] = useState<AgentStepEvent[]>([]);
+  const [streamingMedia, setStreamingMedia] = useState<GeneratedMediaItem[]>([]);
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [canvasExpanded, setCanvasExpanded] = useState(false);
@@ -985,6 +1001,7 @@ export function ChatInterface({
     setStreamingText('');
     setAgentStages([]);
     setAgentSteps([]);
+    setStreamingMedia([]);
 
     const historySnapshot = (
       opts.regenerate && messages.length > 0 && messages[messages.length - 1].role === 'assistant'
@@ -1033,8 +1050,14 @@ export function ChatInterface({
           modelId: activeModel?.id,
           autoMode: isAutoModelMode,
           mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
-          agentMode: mode === 'coding' ? codingAgentMode : 'single',
-          agentEnabled: mode === 'coding' ? true : webSearchEnabled,
+          agentMode:
+            mode === 'coding'
+              ? codingAgentMode
+              : mode === 'chat' && chatCapability === 'coding'
+              ? codingAgentMode
+              : 'single',
+          capability: mode === 'chat' ? chatCapability : undefined,
+          agentEnabled: mode === 'coding' || (mode === 'chat' && chatCapability === 'coding') ? true : webSearchEnabled,
           webSearchEnabled,
           isVoiceMode: opts.isVoiceMode,
           history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
@@ -1174,6 +1197,7 @@ export function ChatInterface({
     setStreamingText('');
     setAgentStages([]);
     setAgentSteps([]);
+    setStreamingMedia([]);
 
     const optimisticUserId = 'temp-user-' + Date.now();
     if (opts.replaceFromMessageId) {
@@ -1226,6 +1250,7 @@ export function ChatInterface({
     let serverAccepted = false;
     let accumulated = '';
     let collectedSteps: AgentStepEvent[] = [];
+    let collectedMedia: GeneratedMediaItem[] = [];
 
     const rollbackUnsentOptimistic = () => {
       if (!serverAccepted && !opts.regenerate && !opts.replaceFromMessageId) {
@@ -1244,8 +1269,14 @@ export function ChatInterface({
           modelId: activeModel.id,
           autoMode: isAutoModelMode,
           mode,
-          agentMode: mode === 'coding' ? codingAgentMode : 'single',
-          agentEnabled: mode === 'coding' ? true : webSearchEnabled,
+          agentMode:
+            mode === 'coding'
+              ? codingAgentMode
+              : mode === 'chat' && chatCapability === 'coding'
+              ? codingAgentMode
+              : 'single',
+          capability: mode === 'chat' ? chatCapability : undefined,
+          agentEnabled: mode === 'coding' || (mode === 'chat' && chatCapability === 'coding') ? true : webSearchEnabled,
           webSearchEnabled,
           content: opts.content,
           modeOptions: getModeOptions(),
@@ -1276,6 +1307,11 @@ export function ChatInterface({
               return next;
             });
           },
+          onMedia: (media) => {
+            serverAccepted = true;
+            collectedMedia = [...collectedMedia, media];
+            setStreamingMedia(collectedMedia);
+          },
           onChunk: (delta) => {
             serverAccepted = true;
             accumulated += delta;
@@ -1289,6 +1325,10 @@ export function ChatInterface({
               summary.agentSteps && summary.agentSteps.length > 0
                 ? summary.agentSteps
                 : collectedSteps;
+            const finalMedia =
+              summary.generatedMedia && summary.generatedMedia.length > 0
+                ? summary.generatedMedia
+                : collectedMedia;
             onMessagesChange((prev) => [
               ...prev,
               {
@@ -1302,10 +1342,12 @@ export function ChatInterface({
                 outputTokens: summary.outputTokens,
                 creditsCharged: summary.creditsUsed,
                 agentSteps: finalSteps,
+                generatedMedia: finalMedia,
                 createdAt: new Date().toISOString(),
               },
             ]);
             setStreamingText('');
+            setStreamingMedia([]);
             setIsStreaming(false);
             onConversationSynced(summary.conversationId, summary.creditsBalance);
             notifyVoiceReply(accumulated);
@@ -1476,8 +1518,10 @@ export function ChatInterface({
   const hasDraft = Boolean(input.trim() || attachments.length > 0);
   const isEmpty = messages.length === 0 && !isStreaming;
 
+  const supportsUnifiedCanvas = mode === 'coding' || mode === 'chat';
+
   const codingArtifacts = useMemo(() => {
-    if (mode !== 'coding') return [];
+    if (!supportsUnifiedCanvas) return [];
     const list = messages.flatMap((msg) =>
       msg.role === 'assistant'
         ? extractArtifactsFromMessage({ messageId: msg.id, content: msg.content, isStreaming: false })
@@ -1493,14 +1537,14 @@ export function ChatInterface({
       );
     }
     return list;
-  }, [mode, messages, isStreaming, streamingText]);
+  }, [supportsUnifiedCanvas, messages, isStreaming, streamingText]);
 
   const lastArtifactIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (mode !== 'coding') {
+    if (!supportsUnifiedCanvas || codingArtifacts.length === 0) {
       setCanvasOpen(false);
       setCanvasExpanded(false);
-      lastArtifactIdRef.current = null;
+      if (!supportsUnifiedCanvas) lastArtifactIdRef.current = null;
       return;
     }
     const latest = codingArtifacts[codingArtifacts.length - 1];
@@ -1509,9 +1553,20 @@ export function ChatInterface({
       setSelectedArtifactId(latest.id);
       setCanvasOpen(true);
     }
-  }, [mode, codingArtifacts]);
+  }, [supportsUnifiedCanvas, codingArtifacts]);
 
-  const showArtifactCanvas = mode === 'coding' && canvasOpen && codingArtifacts.length > 0;
+  const showArtifactCanvas = supportsUnifiedCanvas && canvasOpen && codingArtifacts.length > 0;
+
+  const activePlaceholder =
+    mode === 'chat'
+      ? chatCapability === 'image'
+        ? 'Describe an image to generate right here in Chat...'
+        : chatCapability === 'video'
+        ? 'Describe a video scene to generate right here in Chat...'
+        : chatCapability === 'coding'
+        ? 'Describe an app or website to build in Browser Canvas...'
+        : 'Ask anything, build an app, or generate images & videos...'
+      : modeMeta.placeholder;
 
   useEffect(() => {
     if (!isResizingCanvas) return;
@@ -1608,7 +1663,7 @@ export function ChatInterface({
         ) : (
           <div className="flex flex-col gap-1.5">
             <label htmlFor="chat-composer" className="sr-only">
-              {modeMeta.placeholder}
+              {activePlaceholder}
             </label>
             <textarea
               ref={textareaRef}
@@ -1618,7 +1673,7 @@ export function ChatInterface({
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               disabled={isStreaming}
-              placeholder={modeMeta.placeholder}
+              placeholder={activePlaceholder}
               className={`w-full min-w-0 max-h-40 resize-none bg-transparent pt-1 pb-0.5 px-1.5 text-[16px] sm:text-[14.5px] leading-6 text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] dark:placeholder:text-[#9A9A9A] placeholder:whitespace-nowrap placeholder:overflow-hidden placeholder:text-ellipsis focus:outline-none ${
                 !input ? 'h-9 overflow-hidden' : ''
               }`}
@@ -1691,12 +1746,17 @@ export function ChatInterface({
                             role="menuitem"
                             onClick={() => {
                               setAttachMenuOpen(false);
-                              onNavigateSection?.('images');
+                              if (mode === 'chat') {
+                                setChatCapability('image');
+                                textareaRef.current?.focus();
+                              } else {
+                                onNavigateSection?.('images');
+                              }
                             }}
                             className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
                           >
                             <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Create image</span>
+                            <span>Create image{mode === 'chat' ? ' (inline)' : ''}</span>
                           </button>
                         )}
                         {videoStudioEnabled && (
@@ -1705,12 +1765,32 @@ export function ChatInterface({
                             role="menuitem"
                             onClick={() => {
                               setAttachMenuOpen(false);
-                              onNavigateSection?.('videos');
+                              if (mode === 'chat') {
+                                setChatCapability('video');
+                                textareaRef.current?.focus();
+                              } else {
+                                onNavigateSection?.('videos');
+                              }
                             }}
                             className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
                           >
                             <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Create video</span>
+                            <span>Create video{mode === 'chat' ? ' (inline)' : ''}</span>
+                          </button>
+                        )}
+                        {mode === 'chat' && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              setChatCapability('coding');
+                              textareaRef.current?.focus();
+                            }}
+                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
+                          >
+                            <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
+                            <span>Build web app (Canvas)</span>
                           </button>
                         )}
                         <button
@@ -1780,7 +1860,7 @@ export function ChatInterface({
                   }}
                 />
 
-                {mode === 'coding' && (
+                {(mode === 'coding' || (mode === 'chat' && chatCapability === 'coding')) && (
                   <div
                     role="group"
                     aria-label="Coding AI mode"
@@ -1811,6 +1891,37 @@ export function ChatInterface({
                       <Bot className="w-3 h-3 shrink-0" />
                       <span>Trio Agent</span>
                     </button>
+                  </div>
+                )}
+
+                {mode === 'chat' && (
+                  <div
+                    role="group"
+                    aria-label="Unified Chat capabilities"
+                    data-testid="unified-capability-bar"
+                    className="hidden sm:inline-flex items-center p-0.5 rounded-full border border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F7F7F8] dark:bg-[#222222] shrink-0"
+                  >
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 'coding', label: 'App' },
+                        ...(imageStudioEnabled ? [{ id: 'image', label: 'Image' }] : []),
+                        ...(videoStudioEnabled ? [{ id: 'video', label: 'Video' }] : []),
+                      ] as Array<{ id: UnifiedCapabilityMode; label: string }>
+                    ).map((cap) => (
+                      <button
+                        key={cap.id}
+                        type="button"
+                        onClick={() => setChatCapability(cap.id)}
+                        className={`px-2 py-1 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                          chatCapability === cap.id
+                            ? 'bg-white dark:bg-[#383838] text-[#0D0D0D] dark:text-white shadow-xs'
+                            : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+                        }`}
+                      >
+                        {cap.label}
+                      </button>
+                    ))}
                   </div>
                 )}
 
@@ -2029,7 +2140,7 @@ export function ChatInterface({
 
         {/* Right Top Actions: Canvas Toggle + Guest Log in / Logged-in New Chat & Save */}
         <div className="flex items-center gap-2 shrink-0">
-          {mode === 'coding' && codingArtifacts.length > 0 && (
+          {supportsUnifiedCanvas && codingArtifacts.length > 0 && (
             <button
               type="button"
               data-testid="header-canvas-toggle"
@@ -2210,13 +2321,40 @@ export function ChatInterface({
               {imageStudioEnabled && (
                 <button
                   type="button"
-                  onClick={() => onNavigateSection?.('images')}
+                  onClick={() => {
+                    setChatCapability('image');
+                    textareaRef.current?.focus();
+                  }}
                   className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
                 >
                   <ImageIcon className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
                   <span>Create an image</span>
                 </button>
               )}
+              {videoStudioEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatCapability('video');
+                    textareaRef.current?.focus();
+                  }}
+                  className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+                >
+                  <Clapperboard className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                  <span>Create a video</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setChatCapability('coding');
+                  textareaRef.current?.focus();
+                }}
+                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
+              >
+                <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
+                <span>Build an app</span>
+              </button>
               <button
                 type="button"
                 onClick={() => onNavigateSection?.('writing')}
@@ -2224,14 +2362,6 @@ export function ChatInterface({
               >
                 <Pencil className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
                 <span>Write or edit</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateSection?.('coding')}
-                className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
-              >
-                <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
-                <span>Help with code</span>
               </button>
             </div>
           )}
@@ -2253,6 +2383,9 @@ export function ChatInterface({
                   variants={staggerItemVariants}
                   type="button"
                   onClick={() => {
+                    if ('capability' in starter && starter.capability && mode === 'chat') {
+                      setChatCapability(starter.capability);
+                    }
                     setInput(starter.prompt);
                     textareaRef.current?.focus();
                   }}
@@ -2311,14 +2444,16 @@ export function ChatInterface({
                 const isLastAssistant = msg.role !== 'user' && idx === messages.length - 1;
                 const isEditingThis = editingMessageId === msg.id;
                 const msgArtifacts =
-                  mode === 'coding' && msg.role === 'assistant'
+                  supportsUnifiedCanvas && msg.role === 'assistant'
                     ? extractArtifactsFromMessage({ messageId: msg.id, content: msg.content })
                     : [];
                 const primaryArtifact = msgArtifacts[0] || null;
                 const msgProgressFiles =
-                  mode === 'coding' && msg.role === 'assistant'
+                  supportsUnifiedCanvas && msg.role === 'assistant'
                     ? extractCodingProgressFiles(msg.content, false)
                     : [];
+                const isCodingMessage =
+                  mode === 'coding' || msgArtifacts.length > 0 || msgProgressFiles.length > 0;
                 const codingFallbackSummary = primaryArtifact
                   ? `Built **${primaryArtifact.title}** (${
                       primaryArtifact.framework === 'nextjs'
@@ -2330,7 +2465,7 @@ export function ChatInterface({
                   : '';
                 return (
                   <div key={msg.id} className="space-y-2">
-                    {mode === 'coding' &&
+                    {isCodingMessage &&
                       msg.role === 'assistant' &&
                       (msgProgressFiles.length > 0 || primaryArtifact || (msg.agentSteps && msg.agentSteps.length > 0)) && (
                         <CodingProgressCard
@@ -2355,7 +2490,7 @@ export function ChatInterface({
                           }}
                         />
                       )}
-                    {mode !== 'coding' &&
+                    {!isCodingMessage &&
                       msg.role === 'assistant' &&
                       msg.agentSteps &&
                       msg.agentSteps.length > 0 && (
@@ -2369,7 +2504,7 @@ export function ChatInterface({
                       isCopied={copiedId === msg.id}
                       isEditing={isEditingThis}
                       collapseCodeBlocks={showArtifactCanvas}
-                      hideCodeBlocks={mode === 'coding'}
+                      hideCodeBlocks={isCodingMessage}
                       codingFallbackSummary={codingFallbackSummary}
                       editDraft={isEditingThis ? editDraft : ''}
                       onEditDraftChange={setEditDraft}
@@ -2508,7 +2643,39 @@ export function ChatInterface({
 
               {isStreaming && (
                 <article className="w-full min-w-0 max-w-full space-y-3">
-                  {mode === 'coding' ? (
+                  {streamingMedia.length > 0 && (
+                    <div className="space-y-2.5">
+                      {streamingMedia.map((media) => (
+                        <div
+                          key={media.id}
+                          className="max-w-lg rounded-2xl overflow-hidden border border-[#E5E7EB] dark:border-[#32343A] bg-[#FAFAFB] dark:bg-[#191A1D]"
+                        >
+                          {media.kind === 'image' ? (
+                            <img
+                              src={media.url}
+                              alt={media.prompt}
+                              className="w-full max-h-[420px] object-contain bg-black/5 dark:bg-black/30"
+                            />
+                          ) : (
+                            <video
+                              src={media.url}
+                              controls
+                              playsInline
+                              className="w-full max-h-[420px] bg-black"
+                            />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {mode === 'coding' ||
+                  (mode === 'chat' &&
+                    (chatCapability === 'coding' ||
+                      extractCodingProgressFiles(streamingText, true).length > 0 ||
+                      agentSteps.some((s) =>
+                        ['write_file', 'edit_file', 'verify_preview'].includes(s.toolName || '')
+                      ))) ? (
                     <>
                       <CodingProgressCard
                         isStreaming

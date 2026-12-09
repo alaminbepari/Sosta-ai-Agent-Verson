@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { motion } from 'motion/react';
-import { Check, Copy, FileText, Image as ImageIcon, Pencil, RefreshCw } from 'lucide-react';
+import { Check, Copy, Download, FileText, Image as ImageIcon, Pencil, RefreshCw } from 'lucide-react';
 import { formatPostOutputUsageLabel } from '../../shared/billingLogic';
 import type { ChatMessage } from '../../shared/types';
 import { messageItemVariants } from '../lib/motionConfig';
@@ -144,6 +144,50 @@ export const ChatMessageRow = memo(function ChatMessageRow({
         </>
       ) : (
         <>
+          {msg.generatedMedia && msg.generatedMedia.length > 0 && (
+            <div className="mb-3 space-y-3">
+              {msg.generatedMedia.map((media) => (
+                <div
+                  key={media.id}
+                  data-testid={`inline-media-${media.kind}`}
+                  className="max-w-lg rounded-2xl overflow-hidden border border-[#E5E7EB] dark:border-[#32343A] bg-[#FAFAFB] dark:bg-[#191A1D]"
+                >
+                  {media.kind === 'image' ? (
+                    <img
+                      src={media.url}
+                      alt={media.prompt}
+                      loading="lazy"
+                      className="w-full max-h-[420px] object-contain bg-black/5 dark:bg-black/30"
+                    />
+                  ) : (
+                    <video
+                      src={media.url}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full max-h-[420px] bg-black"
+                    />
+                  )}
+                  <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs border-t border-[#ECEEF2] dark:border-[#26282D]">
+                    <span className="truncate text-[#52525B] dark:text-[#A1A1AA]">
+                      {media.modelName || (media.kind === 'image' ? 'Image Studio' : 'Video Studio')}
+                      {media.aspectRatio ? ` · ${media.aspectRatio}` : ''}
+                      {media.duration ? ` · ${media.duration}` : ''}
+                    </span>
+                    <a
+                      href={media.url}
+                      download={`sostaai-${media.kind}-${media.id}.${media.kind === 'image' ? 'png' : 'mp4'}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-[#24262B] border border-[#E2E4E8] dark:border-[#32343A] font-medium text-[#18181B] dark:text-white hover:border-[#4F6BFF]/50 shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="w-full min-w-0 max-w-full text-[14.5px] sm:text-[15px] leading-[1.65] text-[#0D0D0D] dark:text-[#ECECEC]">
             <MarkdownRenderer
               content={
