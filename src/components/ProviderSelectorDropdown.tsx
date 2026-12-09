@@ -14,7 +14,7 @@ import { ProviderBrandLogo } from './ProviderBrandLogo';
 interface ProviderSelectorDropdownProps {
   selectedFamily: AIProviderFamilyId;
   onSelectFamily: (family: AIProviderFamilyId) => void;
-  modelCountsByFamily: Record<AIProviderFamilyId, number>;
+  modelCountsByFamily: Record<string, number>;
   visibleFamilies?: readonly AIProviderFamilyMeta[];
 }
 

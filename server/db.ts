@@ -8,12 +8,17 @@ import type {
   ManualPaymentConfig,
   PromoCampaignConfig,
 } from '../shared/types';
-import { parsePromoCampaign } from '../shared/billingLogic';
+import {
+  clampProfitMarginPercent,
+  DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT,
+  parsePromoCampaign,
+} from '../shared/billingLogic';
 import { DEFAULT_MANUAL_BDT_RATE, normalizeBdMobileNumber } from '../shared/manualPaymentLogic';
 import {
   parseProviderFamilyVisibility,
   type ProviderFamilyVisibilityMap,
 } from '../shared/providerFamilies';
+import { parseSmartBrainRoutingMode } from '../shared/smartBrain';
 import { isProviderEnvConfigured } from './aiRouter';
 
 const dbPath = path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/zelora.db');
@@ -55,7 +60,7 @@ export function initDatabase(): void {
       plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
       billing_cycle TEXT NOT NULL CHECK(billing_cycle IN ('monthly', 'yearly')) DEFAULT 'monthly',
       cycle_renews_at TEXT NOT NULL,
-      default_model_id TEXT NOT NULL DEFAULT 'mdl-or-free-router',
+      default_model_id TEXT NOT NULL DEFAULT 'mdl-or-gpt6-luna',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -109,6 +114,7 @@ export function initDatabase(): void {
       max_output_tokens INTEGER NOT NULL DEFAULT 8192,
       min_plan_tier INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
+      assigned_family_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -147,9 +153,21 @@ export function initDatabase(): void {
       input_tokens INTEGER NOT NULL DEFAULT 0,
       output_tokens INTEGER NOT NULL DEFAULT 0,
       credits_charged INTEGER NOT NULL DEFAULT 0,
+      agent_steps_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS workspace_files (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      file_path TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'tsx',
+      content TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(conversation_id, file_path)
+    );
+    CREATE INDEX IF NOT EXISTS idx_workspace_files_conv ON workspace_files(conversation_id, file_path ASC);
 
     CREATE TABLE IF NOT EXISTS subscriptions (
       id TEXT PRIMARY KEY,
@@ -273,6 +291,19 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_media_gallery_user_kind ON media_gallery(user_id, kind, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS smart_brain_cache (
+      cache_key TEXT PRIMARY KEY,
+      model_id TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      full_text TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      cached_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_brain_cache_time ON smart_brain_cache(cached_at DESC);
   `);
 
   // Safe migrations for pre-existing databases
@@ -296,7 +327,40 @@ export function initDatabase(): void {
   if (!userColNames.has('totp_enabled')) {
     db.exec('ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!userColNames.has('has_password')) {
+    db.exec('ALTER TABLE users ADD COLUMN has_password INTEGER NOT NULL DEFAULT 1;');
+  }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone IS NOT NULL;');
+
+  const usageCols = db.prepare('PRAGMA table_info(usage_logs)').all() as Array<{ name: string }>;
+  const usageColNames = new Set(usageCols.map((c) => c.name));
+  if (!usageColNames.has('smart_brain_mode')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN smart_brain_mode TEXT;');
+  }
+  if (!usageColNames.has('smart_brain_reason')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN smart_brain_reason TEXT;');
+  }
+  if (!usageColNames.has('smart_brain_switched')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN smart_brain_switched INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!usageColNames.has('smart_brain_cache_hit')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN smart_brain_cache_hit INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!usageColNames.has('smart_brain_saved_usd')) {
+    db.exec('ALTER TABLE usage_logs ADD COLUMN smart_brain_saved_usd REAL NOT NULL DEFAULT 0;');
+  }
+
+  const modelCols = db.prepare('PRAGMA table_info(ai_models)').all() as Array<{ name: string }>;
+  const modelColNames = new Set(modelCols.map((c) => c.name));
+  if (!modelColNames.has('assigned_family_id')) {
+    db.exec('ALTER TABLE ai_models ADD COLUMN assigned_family_id TEXT;');
+  }
+
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+  const msgColNames = new Set(msgCols.map((c) => c.name));
+  if (!msgColNames.has('agent_steps_json')) {
+    db.exec("ALTER TABLE messages ADD COLUMN agent_steps_json TEXT NOT NULL DEFAULT '[]';");
+  }
 
   seedInitialCatalog();
 }
@@ -320,32 +384,26 @@ function seedInitialCatalog(): void {
         'plan-free',
         'free',
         'Free',
-        'For students and everyday exploration',
+        'For students & everyday AI exploration',
         0,
         0,
-        250000,
+        150000,
         JSON.stringify([
-          'mdl-or-free-router',
-          'mdl-or-gemma-4-31b',
-          'mdl-or-gemma-4-26b',
-          'mdl-or-nemotron-ultra',
-          'mdl-or-nemotron-super-vl',
-          'mdl-or-nemotron-lightning',
           'mdl-or-gpt6-luna',
-          'mdl-or-gpt4o-mini',
-          'mdl-gemini-hydrogen',
-          'mdl-gemini-flash-lite',
+          'mdl-or-gemini-31-flash-lite',
           'mdl-or-claude-haiku',
+          'mdl-or-grok-420',
+          'mdl-or-nano-banana-2-lite',
         ]),
         32000,
-        4096,
-        4,
+        2048,
+        5,
         30,
         JSON.stringify([
-          '250,000 monthly workspace credits',
-          '30 daily AI requests',
-          'OpenRouter Free Models, GPT-6 Luna & Gemini 4 Hydrogen',
-          'AI Chat, Writing & Coding modes',
+          '150,000 monthly credits (Smart Auto-Saver)',
+          '30 daily AI requests · up to 2,048 output tokens',
+          'GPT-6 Luna, Gemini 3.1 Flash Lite, Claude Haiku 5.5 & Grok 4.20',
+          'Chat, Writing, Coding & Nano Banana 2 Lite images',
         ]),
         0,
         now,
@@ -354,35 +412,33 @@ function seedInitialCatalog(): void {
         'plan-starter',
         'starter',
         'Starter',
-        'For creators and independent builders',
-        9,
-        86,
-        2000000,
+        'Best budget pack for creators & daily builders',
+        2.5,
+        24,
+        1500000,
         JSON.stringify([
-          'mdl-or-free-router',
-          'mdl-or-gemma-4-31b',
-          'mdl-or-gemma-4-26b',
-          'mdl-or-nemotron-ultra',
-          'mdl-or-nemotron-super-vl',
-          'mdl-or-nemotron-lightning',
           'mdl-or-gpt6-luna',
-          'mdl-or-gpt61-terra',
-          'mdl-or-gpt4o-mini',
-          'mdl-or-gpt4o',
-          'mdl-gemini-hydrogen',
-          'mdl-gemini-flash-lite',
+          'mdl-or-gemini-31-flash-lite',
           'mdl-or-claude-haiku',
+          'mdl-or-grok-420',
+          'mdl-or-nano-banana-2-lite',
+          'mdl-or-gpt61-terra',
+          'mdl-or-gemini-38-flash',
+          'mdl-or-gemini-4-hydrogen',
+          'mdl-or-grok-420-multi',
+          'mdl-or-grok-43',
+          'mdl-or-nano-banana-2',
           'mdl-or-nano-banana-21',
         ]),
         64000,
-        8192,
-        10,
-        150,
+        4096,
+        15,
+        200,
         JSON.stringify([
-          '2,000,000 (2M) monthly credits',
-          '150 daily AI requests',
-          'GPT-6.1 Terra, GPT-4o, Claude Haiku & Nano Banana 2.1',
-          '10 MB file assistant uploads',
+          '1,500,000 (1.5M) monthly credits (+20% bonus value)',
+          '200 daily AI requests · up to 4,096 output tokens',
+          'GPT-6.1 Terra, Gemini 3.8 Flash, Gemini 4 Hydrogen & Grok 4.3',
+          'Image Studio (Nano Banana 2 & 2.1) + 15 MB uploads',
         ]),
         1,
         now,
@@ -391,20 +447,39 @@ function seedInitialCatalog(): void {
         'plan-pro',
         'pro',
         'Pro',
-        'For full-stack engineers and power users',
-        29,
-        278,
-        10000000,
-        JSON.stringify(['*']),
-        128000,
-        16384,
-        25,
-        500,
+        'Most popular for engineers & power creators',
+        7.5,
+        72,
+        5000000,
         JSON.stringify([
-          '10,000,000 (10M) monthly credits',
-          '500 daily AI requests',
-          'All Frontier Models: GPT-6.2 Astra, Claude Fable 5.2 & Gemini 4',
-          'Priority Image (up to 4K) & Video Generation Studios',
+          'mdl-or-gpt6-luna',
+          'mdl-or-gemini-31-flash-lite',
+          'mdl-or-claude-haiku',
+          'mdl-or-grok-420',
+          'mdl-or-nano-banana-2-lite',
+          'mdl-or-gpt61-terra',
+          'mdl-or-gemini-38-flash',
+          'mdl-or-gemini-4-hydrogen',
+          'mdl-or-grok-420-multi',
+          'mdl-or-grok-43',
+          'mdl-or-nano-banana-2',
+          'mdl-or-nano-banana-21',
+          'mdl-or-gpt62-sol',
+          'mdl-or-gemini-4-neon',
+          'mdl-or-claude-sonnet',
+          'mdl-or-grok-47',
+          'mdl-or-gpt5-image',
+          'mdl-or-gemini-omni-11-video',
+        ]),
+        128000,
+        8192,
+        30,
+        600,
+        JSON.stringify([
+          '5,000,000 (5M) monthly credits (+33% bonus value)',
+          '600 daily AI requests · up to 8,192 output tokens',
+          'GPT-6.2 Sol, Claude Sonnet 5.5, Gemini 4 Neon & Grok 4.7',
+          'GPT-5 Image & Gemini Omni 1.1 Video Studio + 30 MB uploads',
         ]),
         2,
         now,
@@ -413,20 +488,20 @@ function seedInitialCatalog(): void {
         'plan-business',
         'business',
         'Business',
-        'For scaling teams and high-volume agencies',
-        79,
-        758,
-        30000000,
+        'Unrestricted frontier AI for teams & heavy work',
+        18,
+        172,
+        13500000,
         JSON.stringify(['*']),
         256000,
-        32768,
+        16384,
         50,
-        2000,
+        2500,
         JSON.stringify([
-          '30,000,000 (30M) monthly credits',
-          '2,000 daily AI requests',
-          'Unrestricted ChatGPT, Claude, Gemini & Media Studio suite',
-          '50 MB document analysis & priority support',
+          '13,500,000 (13.5M) monthly credits (+50% bonus value)',
+          '2,500 daily AI requests · up to 16,384 output tokens',
+          'ALL Ultra-Flagships: GPT-6.2 Astra Pro, Claude Opus/Fable/Mythos & Gemini 4 Carbon',
+          '4K Pro Image, GPT-5.4 Image 2 & Omni 1.2 Video + 50 MB uploads',
         ]),
         3,
         now,
@@ -450,8 +525,6 @@ function seedInitialCatalog(): void {
     const providers = [
       ['prov-google', 'google', 'Google Gemini', 'https://generativelanguage.googleapis.com', 'GEMINI_API_KEY', 60000, 2, 120, now],
       ['prov-openai', 'openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 60000, 2, 90, now],
-      ['prov-anthropic', 'anthropic', 'Anthropic Claude', 'https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY', 60000, 2, 60, now],
-      ['prov-deepseek', 'deepseek', 'DeepSeek', 'https://api.deepseek.com', 'DEEPSEEK_API_KEY', 60000, 2, 90, now],
     ];
     const tx = db.transaction(() => {
       for (const p of providers) insertProvider.run(...p);
@@ -554,57 +627,6 @@ function seedInitialCatalog(): void {
         128000,
         16384,
         1,
-        now,
-        now,
-      ],
-      [
-        'mdl-claude-sonnet',
-        'prov-anthropic',
-        'claude-sonnet-4-20250514',
-        'Claude Sonnet 4',
-        'Anthropic editorial & software engineering specialist with crisp long-form prose.',
-        JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
-        5,
-        2.5,
-        3.0,
-        15.0,
-        200000,
-        8192,
-        2,
-        now,
-        now,
-      ],
-      [
-        'mdl-deepseek-chat',
-        'prov-deepseek',
-        'deepseek-chat',
-        'DeepSeek V3',
-        'High-efficiency open-weights model strong in backend architecture and multilingual prose.',
-        JSON.stringify(['chat', 'writing', 'coding']),
-        1,
-        0.5,
-        0.27,
-        1.1,
-        64000,
-        8192,
-        1,
-        now,
-        now,
-      ],
-      [
-        'mdl-deepseek-reasoner',
-        'prov-deepseek',
-        'deepseek-reasoner',
-        'DeepSeek R1',
-        'Step-by-step analytical reasoning model for algorithms, math, and root-cause debugging.',
-        JSON.stringify(['chat', 'coding', 'reasoning']),
-        3,
-        1.5,
-        0.55,
-        2.19,
-        64000,
-        8192,
-        2,
         now,
         now,
       ],
@@ -730,185 +752,18 @@ function seedInitialCatalog(): void {
   const openRouterModels: Array<
     [string, string, string, string, string, number, number, number, number, number, number, number]
   > = [
-    [
-      'mdl-or-auto',
-      'openrouter/auto',
-      'Auto Router',
-      'Automatically routes every prompt to the best available frontier model via your single OpenRouter API key.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      2,
-      1.0,
-      0.5,
-      1.5,
-      128000,
-      8192,
-      0,
-    ],
-    [
-      'mdl-or-gpt4o',
-      'openai/gpt-4o',
-      'GPT-4o',
-      'OpenAI flagship omni-modal model for coding, writing, vision, and complex tasks via OpenRouter.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      4,
-      2.0,
-      2.5,
-      10.0,
-      128000,
-      16384,
-      1,
-    ],
-    [
-      'mdl-or-gpt4o-mini',
-      'openai/gpt-4o-mini',
-      'GPT-4o Mini',
-      'Fast, cost-efficient OpenAI assistant routed through OpenRouter for everyday chat, writing, and vision.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      1,
-      0.5,
-      0.15,
-      0.6,
-      128000,
-      16384,
-      0,
-    ],
-    [
-      'mdl-or-gpt5-sol',
-      'openai/gpt-5.6-sol',
-      'GPT-5.6 Sol',
-      'High-speed next-generation OpenAI model for balanced coding, writing, and analysis.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      5,
-      2.0,
-      2.5,
-      10.0,
-      200000,
-      16384,
-      2,
-    ],
-    [
-      'mdl-or-gpt5-luna',
-      'openai/gpt-5.6-luna',
-      'GPT-5.6 Luna',
-      'Flagship OpenAI deep reasoning and software architecture model.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
-      8,
-      3.0,
-      5.0,
-      15.0,
-      200000,
-      16384,
-      2,
-    ],
-    [
-      'mdl-or-claude-haiku',
-      'anthropic/claude-haiku-5.5',
-      'Claude Haiku 5.5',
-      'Ultra-fast, lightweight Anthropic model for crisp writing, Q&A, and quick code edits.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      2,
-      0.8,
-      0.8,
-      4.0,
-      200000,
-      16384,
-      1,
-    ],
-    [
-      'mdl-or-claude-sonnet',
-      'anthropic/claude-sonnet-5.5',
-      'Claude Sonnet 5.5',
-      'Anthropic editorial, architecture, and software engineering specialist via OpenRouter.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
-      5,
-      2.5,
-      3.0,
-      15.0,
-      200000,
-      16384,
-      2,
-    ],
-    [
-      'mdl-or-claude-opus',
-      'anthropic/claude-opus-5.5',
-      'Claude Opus 5.5',
-      'Anthropic flagship intelligence for complex reasoning, research, and long-horizon coding.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
-      10,
-      4.0,
-      15.0,
-      75.0,
-      200000,
-      16384,
-      2,
-    ],
-    [
-      'mdl-or-deepseek-pro',
-      'deepseek/deepseek-v4-pro-0813',
-      'DeepSeek V4 Pro',
-      'High-efficiency DeepSeek reasoning and coding powerhouse accessed through OpenRouter.',
-      JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
-      2,
-      1.0,
-      0.5,
-      2.0,
-      128000,
-      16384,
-      0,
-    ],
-    [
-      'mdl-or-llama-33',
-      'meta-llama/llama-3.3-70b-instruct',
-      'Llama 3.3 70B',
-      'Meta open-weights 70B model via OpenRouter for fast multilingual writing and analysis.',
-      JSON.stringify(['chat', 'writing', 'coding']),
-      1,
-      0.4,
-      0.12,
-      0.3,
-      128000,
-      8192,
-      0,
-    ],
-    [
-      'mdl-or-nano-banana-21',
-      'google/gemini-nano-banana-2.1',
-      'Nano Banana 2.1',
-      'High-resolution 1K–4K Gemini image generation & editing routed through OpenRouter.',
-      JSON.stringify(['image']),
-      25,
-      0,
-      0.06,
-      0.06,
-      8000,
-      1024,
-      0,
-    ],
-    [
-      'mdl-or-gpt5-image-mini',
-      'openai/gpt-5-image-mini',
-      'GPT-5 Image Mini',
-      'Fast OpenAI image generation and editing via your single OpenRouter API key.',
-      JSON.stringify(['image']),
-      20,
-      0,
-      0.04,
-      0.04,
-      8000,
-      1024,
-      0,
-    ],
+    // --- 1. ChatGPT (OpenAI via OpenRouter) — 5 Latest Models ---
     [
       'mdl-or-gpt6-luna',
       'openai/gpt-6-luna',
       'GPT-6 Luna',
-      'Ultra-fast next-gen OpenAI GPT-6 model for everyday chat, writing, coding, and summaries.',
+      'Ultra-fast next-gen OpenAI GPT-6 model for everyday chat, writing, coding, and vision via OpenRouter.',
       JSON.stringify(['chat', 'writing', 'coding', 'vision']),
       0,
       400,
       0.1,
       0.5,
-      200000,
+      1050000,
       16384,
       0,
     ],
@@ -922,7 +777,7 @@ function seedInitialCatalog(): void {
       3000,
       1.0,
       5.0,
-      200000,
+      1050000,
       16384,
       1,
     ],
@@ -936,7 +791,7 @@ function seedInitialCatalog(): void {
       6000,
       2.0,
       10.0,
-      256000,
+      1050000,
       32768,
       2,
     ],
@@ -950,8 +805,138 @@ function seedInitialCatalog(): void {
       18000,
       8.0,
       40.0,
-      256000,
+      1050000,
       32768,
+      2,
+    ],
+    [
+      'mdl-or-gpt62-astra-pro',
+      'openai/gpt-6.2-astra-pro',
+      'GPT-6.2 Astra Pro',
+      'Maximum-depth OpenAI GPT-6.2 Astra Pro for hardest research, systems design, and reasoning.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      24000,
+      8.0,
+      40.0,
+      1050000,
+      32768,
+      2,
+    ],
+
+    // --- 2. Gemini (Google via OpenRouter) — 5 Latest Models ---
+    [
+      'mdl-or-gemini-31-flash-lite',
+      'google/gemini-3.1-flash-lite-preview',
+      'Gemini 3.1 Flash Lite',
+      'Ultra-low-latency Google Gemini model via OpenRouter for fast drafts, chat, and high-volume tasks.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      800,
+      0.25,
+      1.5,
+      1048576,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-gemini-38-flash',
+      'google/gemini-3.8-flash',
+      'Gemini 3.8 Flash',
+      'Fast multimodal Google Gemini 3.8 Flash via OpenRouter for crisp coding, writing, and analysis.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      2000,
+      0.83,
+      4.13,
+      1048576,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-gemini-4-hydrogen',
+      'google/gemini-4-hydrogen',
+      'Gemini 4 Hydrogen',
+      'Versatile Google Gemini 4 model via OpenRouter for everyday chat, coding, vision, and long context.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      3000,
+      1.5,
+      7.5,
+      1048576,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-gemini-4-neon',
+      'google/gemini-4-neon',
+      'Gemini 4 Neon',
+      'High-precision Google Gemini 4 reasoning and full-stack software engineering model via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      6000,
+      3.0,
+      15.0,
+      1048576,
+      32768,
+      1,
+    ],
+    [
+      'mdl-or-gemini-4-carbon',
+      'google/gemini-4-carbon',
+      'Gemini 4 Carbon',
+      'Flagship Google Gemini 4 Carbon model via OpenRouter for deep reasoning and multi-document synthesis.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      10000,
+      4.0,
+      20.0,
+      1048576,
+      32768,
+      2,
+    ],
+
+    // --- 3. Claude (Anthropic via OpenRouter) — 5 Latest Models ---
+    [
+      'mdl-or-claude-haiku',
+      'anthropic/claude-haiku-5.5',
+      'Claude Haiku 5.5',
+      'Ultra-fast, lightweight Anthropic Claude 5.5 model for crisp writing, Q&A, and quick code edits.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      400,
+      0.1,
+      0.5,
+      1000000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-claude-sonnet',
+      'anthropic/claude-sonnet-5.5',
+      'Claude Sonnet 5.5',
+      'Anthropic editorial, architecture, and software engineering specialist via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      6000,
+      2.0,
+      10.0,
+      1000000,
+      16384,
+      1,
+    ],
+    [
+      'mdl-or-claude-opus',
+      'anthropic/claude-opus-5.5',
+      'Claude Opus 5.5',
+      'Anthropic flagship intelligence for complex reasoning, research, and long-horizon coding.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      12000,
+      4.0,
+      20.0,
+      1000000,
+      16384,
       2,
     ],
     [
@@ -964,15 +949,131 @@ function seedInitialCatalog(): void {
       18000,
       8.0,
       40.0,
-      200000,
+      1000000,
       16384,
       2,
     ],
     [
-      'mdl-or-gpt5-image',
-      'openai/gpt-5-image',
-      'GPT-5 Image',
-      'Flagship OpenAI photorealistic image synthesis and detailed text rendering via OpenRouter.',
+      'mdl-or-claude-mythos',
+      'anthropic/claude-mythos-5.2',
+      'Claude Mythos 5.2',
+      'Frontier Anthropic Claude Mythos 5.2 deep intelligence model for research and precision engineering.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      18000,
+      8.0,
+      40.0,
+      1000000,
+      16384,
+      2,
+    ],
+
+    // --- 4. Grok (xAI via OpenRouter) — 4 Latest Models ---
+    [
+      'mdl-or-grok-420',
+      'x-ai/grok-4.20',
+      'Grok 4.20',
+      'Fast 2M-context xAI Grok model via OpenRouter for everyday chat, analysis, and coding.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
+      0,
+      1800,
+      1.25,
+      2.5,
+      2000000,
+      16384,
+      0,
+    ],
+    [
+      'mdl-or-grok-420-multi',
+      'x-ai/grok-4.20-multi-agent',
+      'Grok 4.20 Multi-Agent',
+      'Multi-agent xAI Grok 4.20 reasoning model with 2M context for complex research and planning.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      2400,
+      1.25,
+      2.5,
+      2000000,
+      16384,
+      1,
+    ],
+    [
+      'mdl-or-grok-43',
+      'x-ai/grok-4.3',
+      'Grok 4.3',
+      'Balanced xAI Grok 4.3 model via OpenRouter for strong coding, math, and technical problem solving.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      2800,
+      1.25,
+      2.5,
+      1000000,
+      16384,
+      1,
+    ],
+    [
+      'mdl-or-grok-47',
+      'x-ai/grok-4.7',
+      'Grok 4.7',
+      'Latest flagship xAI Grok 4.7 frontier reasoning and coding model via OpenRouter.',
+      JSON.stringify(['chat', 'writing', 'coding', 'vision', 'reasoning']),
+      0,
+      4800,
+      2.0,
+      6.0,
+      500000,
+      32768,
+      2,
+    ],
+
+    // --- Image Models via OpenRouter (OpenAI GPT Image + Google Gemini Nano Banana) ---
+    [
+      'mdl-or-nano-banana-2-lite',
+      'google/gemini-3.1-flash-lite-image',
+      'Nano Banana 2 Lite',
+      'Fast Google Gemini 3.1 Flash Lite image generation & editing via OpenRouter.',
+      JSON.stringify(['image']),
+      15000,
+      0,
+      0.02,
+      0.02,
+      8000,
+      1024,
+      0,
+    ],
+    [
+      'mdl-or-nano-banana-2',
+      'google/gemini-3.1-flash-image',
+      'Nano Banana 2',
+      'High-speed 1K–4K Google Gemini 3.1 Flash image synthesis & editing via OpenRouter.',
+      JSON.stringify(['image']),
+      20000,
+      0,
+      0.04,
+      0.04,
+      8000,
+      1024,
+      1,
+    ],
+    [
+      'mdl-or-nano-banana-21',
+      'google/gemini-nano-banana-2.1',
+      'Nano Banana 2.1',
+      'High-resolution 1K–4K Gemini Nano Banana 2.1 image generation & editing via OpenRouter.',
+      JSON.stringify(['image']),
+      25000,
+      0,
+      0.06,
+      0.06,
+      8000,
+      1024,
+      1,
+    ],
+    [
+      'mdl-or-nano-banana-pro',
+      'google/gemini-3-pro-image',
+      'Nano Banana Pro',
+      'Studio-grade 1K–4K Google Gemini 3 Pro image synthesis & intricate typography via OpenRouter.',
       JSON.stringify(['image']),
       30000,
       0,
@@ -980,104 +1081,69 @@ function seedInitialCatalog(): void {
       0.08,
       8000,
       1024,
+      2,
+    ],
+    [
+      'mdl-or-gpt5-image',
+      'openai/gpt-5-image',
+      'GPT-5 Image',
+      'OpenAI GPT-5 photorealistic image generation and editing via OpenRouter.',
+      JSON.stringify(['image']),
+      28000,
+      0,
+      0.08,
+      0.08,
+      8000,
+      1024,
       1,
+    ],
+    [
+      'mdl-or-gpt54-image-2',
+      'openai/gpt-5.4-image-2',
+      'GPT-5.4 Image 2',
+      'Latest flagship OpenAI GPT-5.4 Image 2 studio generation and text rendering via OpenRouter.',
+      JSON.stringify(['image']),
+      35000,
+      0,
+      0.1,
+      0.1,
+      8000,
+      1024,
+      2,
+    ],
+
+    // --- Video Models via OpenRouter ---
+    [
+      'mdl-or-gemini-omni-11-video',
+      'google/gemini-omni-1.1-flash',
+      'Gemini Omni 1.1 Video',
+      'Fast multimodal AI text-to-video & image-to-video generation via OpenRouter.',
+      JSON.stringify(['video']),
+      180000,
+      0,
+      0.25,
+      0.25,
+      32000,
+      4096,
+      1,
+    ],
+    [
+      'mdl-or-gemini-omni-12-video',
+      'google/gemini-omni-1.2-flash',
+      'Gemini Omni 1.2 Video',
+      'Latest flagship multimodal AI video generation, keyframe animation & extension via OpenRouter.',
+      JSON.stringify(['video']),
+      250000,
+      0,
+      0.35,
+      0.35,
+      32000,
+      4096,
+      2,
     ],
   ];
 
   for (const m of openRouterModels) {
-    upsertOpenRouterModel.run(...m, now, now);
-  }
-
-  const openRouterFreeModels: Array<
-    [string, string, string, string, string, number, number, number, number, number, number, number]
-  > = [
-    [
-      'mdl-or-free-router',
-      'openrouter/free',
-      'Free Models Router',
-      'Automatically routes your prompt to the best available free model at zero API cost.',
-      JSON.stringify(['chat', 'writing', 'coding']),
-      1,
-      0.25,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-    [
-      'mdl-or-gemma-4-31b',
-      'google/gemma-4-31b-it:free',
-      'Gemma 4 31B',
-      'Fast, capable open-weights Google Gemma 4 31B model available on the free tier.',
-      JSON.stringify(['chat', 'writing', 'coding']),
-      1,
-      0.25,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-    [
-      'mdl-or-nemotron-ultra',
-      'nvidia/nemotron-3-ultra-550b-a55b:free',
-      'Nemotron 3 Ultra',
-      'NVIDIA 550B reasoning and coding powerhouse available free of charge.',
-      JSON.stringify(['chat', 'writing', 'coding', 'reasoning']),
-      1,
-      0.25,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-    [
-      'mdl-or-gemma-4-26b',
-      'google/gemma-4-26b-a4b-it:free',
-      'Gemma 4 26B Fast',
-      'Lightweight mixture-of-experts Google Gemma 4 model on OpenRouter free tier.',
-      JSON.stringify(['chat', 'writing', 'coding']),
-      0,
-      0,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-    [
-      'mdl-or-nemotron-lightning',
-      'nvidia/nemotron-3.5-lightning:free',
-      'Nemotron 3.5 Lightning',
-      'Ultra-fast NVIDIA open model built for instant free-tier answers and summaries.',
-      JSON.stringify(['chat', 'writing', 'coding']),
-      0,
-      0,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-    [
-      'mdl-or-nemotron-super-vl',
-      'nvidia/nemotron-3.5-super-vl:free',
-      'Nemotron 3.5 Super VL',
-      'Multimodal vision and language model from NVIDIA available on the free tier.',
-      JSON.stringify(['chat', 'writing', 'coding', 'vision']),
-      0,
-      0,
-      0,
-      0,
-      128000,
-      4096,
-      0,
-    ],
-  ];
-
-  for (const m of openRouterFreeModels) {
     upsertOpenRouterModel.run(...m, now, now);
   }
 
@@ -1346,9 +1412,635 @@ function seedInitialCatalog(): void {
     ).run('openrouterOnlyProvidersV1', 'true', now);
   }
 
-  // Ensure users whose default_model_id pointed to a paused model or disabled provider fall back cleanly to Free Models Router
+  // Keep only OpenRouter, Google Gemini, and OpenAI (GPT) API providers
+  db.prepare(`
+    INSERT OR IGNORE INTO ai_providers (
+      id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
+    ) VALUES ('prov-google', 'google', 'Google Gemini', 'https://generativelanguage.googleapis.com', 'GEMINI_API_KEY', 0, 60000, 2, 120, ?)
+  `).run(now);
+  db.prepare(`
+    INSERT OR IGNORE INTO ai_providers (
+      id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
+    ) VALUES ('prov-openai', 'openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 0, 60000, 2, 90, ?)
+  `).run(now);
   db.prepare(
-    `UPDATE users SET default_model_id = 'mdl-or-free-router'
+    "DELETE FROM ai_providers WHERE slug NOT IN ('openrouter', 'google', 'openai')"
+  ).run();
+
+  // One-time migration: Route all chat families (ChatGPT, Gemini, Claude, Grok) cleanly via OpenRouter and remove Free Model suite
+  const fourFamiliesMigrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'openrouterFourFamiliesV1'")
+    .get() as { value: string } | undefined;
+
+  if (!fourFamiliesMigrated) {
+    db.prepare(
+      "UPDATE ai_providers SET is_active = CASE WHEN slug = 'openrouter' THEN 1 ELSE 0 END, updated_at = ?"
+    ).run(now);
+
+    // Remove legacy Free Model suite, superseded OpenRouter chat models, and duplicate direct-provider chat models
+    const removedModelIds = [
+      'mdl-or-free-router',
+      'mdl-or-gemma-4-31b',
+      'mdl-or-gemma-4-26b',
+      'mdl-or-nemotron-ultra',
+      'mdl-or-nemotron-super-vl',
+      'mdl-or-nemotron-lightning',
+      'mdl-or-auto',
+      'mdl-or-deepseek-pro',
+      'mdl-or-llama-33',
+      'mdl-or-gpt5-sol',
+      'mdl-or-gpt5-luna',
+      'mdl-or-gpt4o',
+      'mdl-or-gpt4o-mini',
+      'mdl-gemini-hydrogen',
+      'mdl-gemini-flash-lite',
+      'mdl-gemini-neon',
+      'mdl-gemini-carbon',
+      'mdl-openai-4o',
+      'mdl-openai-4o-mini',
+    ];
+    const deleteModelStmt = db.prepare('DELETE FROM ai_models WHERE id = ?');
+    for (const id of removedModelIds) {
+      deleteModelStmt.run(id);
+    }
+
+    // Ensure all 19 latest OpenRouter chat models across ChatGPT, Gemini, Claude & Grok are active & calibrated
+    const latestCalibration: Array<[string, number, number, number]> = [
+      // ChatGPT (5)
+      ['mdl-or-gpt6-luna', 0, 400, 0],
+      ['mdl-or-gpt61-terra', 0, 3000, 1],
+      ['mdl-or-gpt62-sol', 0, 6000, 2],
+      ['mdl-or-gpt62-astra', 0, 18000, 2],
+      ['mdl-or-gpt62-astra-pro', 0, 24000, 2],
+      // Gemini (5)
+      ['mdl-or-gemini-31-flash-lite', 0, 800, 0],
+      ['mdl-or-gemini-38-flash', 0, 2000, 0],
+      ['mdl-or-gemini-4-hydrogen', 0, 3000, 0],
+      ['mdl-or-gemini-4-neon', 0, 6000, 1],
+      ['mdl-or-gemini-4-carbon', 0, 10000, 2],
+      // Claude (5)
+      ['mdl-or-claude-haiku', 0, 400, 0],
+      ['mdl-or-claude-sonnet', 0, 6000, 1],
+      ['mdl-or-claude-opus', 0, 12000, 2],
+      ['mdl-or-claude-fable', 0, 18000, 2],
+      ['mdl-or-claude-mythos', 0, 18000, 2],
+      // Grok (4)
+      ['mdl-or-grok-420', 0, 1800, 0],
+      ['mdl-or-grok-420-multi', 0, 2400, 1],
+      ['mdl-or-grok-43', 0, 2800, 1],
+      ['mdl-or-grok-47', 0, 4800, 2],
+    ];
+    for (const [id, baseCost, per1kCost, tier] of latestCalibration) {
+      db.prepare(
+        'UPDATE ai_models SET credit_cost_base = ?, credit_cost_per_1k_tokens = ?, min_plan_tier = ?, is_active = 1, updated_at = ? WHERE id = ?'
+      ).run(baseCost, per1kCost, tier, now, id);
+    }
+
+    // Enable all 4 provider families (ChatGPT, Gemini, Claude, Grok)
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run(
+      'providerFamilyVisibility',
+      JSON.stringify({ chatgpt: true, gemini: true, claude: true, grok: true }),
+      now
+    );
+
+    const freeAllowed = JSON.stringify([
+      'mdl-or-gpt6-luna',
+      'mdl-or-gemini-31-flash-lite',
+      'mdl-or-gemini-38-flash',
+      'mdl-or-gemini-4-hydrogen',
+      'mdl-or-claude-haiku',
+      'mdl-or-grok-420',
+    ]);
+    const starterAllowed = JSON.stringify([
+      'mdl-or-gpt6-luna',
+      'mdl-or-gpt61-terra',
+      'mdl-or-gemini-31-flash-lite',
+      'mdl-or-gemini-38-flash',
+      'mdl-or-gemini-4-hydrogen',
+      'mdl-or-gemini-4-neon',
+      'mdl-or-claude-haiku',
+      'mdl-or-claude-sonnet',
+      'mdl-or-grok-420',
+      'mdl-or-grok-420-multi',
+      'mdl-or-grok-43',
+      'mdl-or-nano-banana-21',
+    ]);
+
+    db.prepare(
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ?, updated_at = ? WHERE id = 'plan-free'"
+    ).run(
+      freeAllowed,
+      JSON.stringify([
+        '250,000 monthly workspace credits',
+        '30 daily AI requests',
+        'GPT-6 Luna, Gemini 4 Hydrogen, Claude Haiku 5.5 & Grok 4.20',
+        'AI Chat, Writing & Coding modes',
+      ]),
+      now
+    );
+    db.prepare(
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, features_json = ?, updated_at = ? WHERE id = 'plan-starter'"
+    ).run(
+      starterAllowed,
+      JSON.stringify([
+        '2,000,000 (2M) monthly credits',
+        '150 daily AI requests',
+        'GPT-6.1 Terra, Gemini 4 Neon, Claude Sonnet 5.5 & Grok 4.3',
+        '10 MB file assistant uploads & Nano Banana 2.1',
+      ]),
+      now
+    );
+    db.prepare(
+      "UPDATE subscription_plans SET features_json = ?, updated_at = ? WHERE id = 'plan-pro'"
+    ).run(
+      JSON.stringify([
+        '10,000,000 (10M) monthly credits',
+        '500 daily AI requests',
+        'All Frontier Models: GPT-6.2 Astra Pro, Gemini 4 Carbon, Claude Mythos 5.2 & Grok 4.7',
+        'Priority Image (up to 4K) & Video Generation Studios',
+      ]),
+      now
+    );
+    db.prepare(
+      "UPDATE subscription_plans SET features_json = ?, updated_at = ? WHERE id = 'plan-business'"
+    ).run(
+      JSON.stringify([
+        '30,000,000 (30M) monthly credits',
+        '2,000 daily AI requests',
+        'Unrestricted ChatGPT, Gemini, Claude, Grok & Media Studio suite',
+        '50 MB document analysis & priority support',
+      ]),
+      now
+    );
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('defaultNewUserModelId', 'mdl-or-gpt6-luna', now);
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('openrouterFourFamiliesV1', 'true', now);
+  }
+
+  // One-time migration: Separate Image Models (GPT Image + Gemini Nano Banana) and Video Models (Gemini Omni) cleanly via OpenRouter
+  const separateImageVideoMigrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'openrouterSeparateImageVideoV1'")
+    .get() as { value: string } | undefined;
+
+  if (!separateImageVideoMigrated) {
+    // Remove obsolete OpenRouter slug & duplicate direct-Google image/video entries
+    const legacyMediaIds = [
+      'mdl-or-gpt5-image-mini',
+      'mdl-gemini-image',
+      'mdl-gemini-nano-banana-21',
+      'mdl-gemini-pro-image',
+      'mdl-gemini-video',
+    ];
+    const delMediaStmt = db.prepare('DELETE FROM ai_models WHERE id = ?');
+    for (const id of legacyMediaIds) {
+      delMediaStmt.run(id);
+    }
+
+    // Activate & calibrate all 6 OpenRouter Image Models + 2 OpenRouter Video Models
+    const mediaCalibration: Array<[string, number, number, number]> = [
+      // Image Models (6: 4 Gemini Nano Banana + 2 OpenAI GPT Image)
+      ['mdl-or-nano-banana-2-lite', 15000, 0, 0],
+      ['mdl-or-nano-banana-2', 20000, 0, 1],
+      ['mdl-or-nano-banana-21', 25000, 0, 1],
+      ['mdl-or-gpt5-image', 28000, 0, 1],
+      ['mdl-or-nano-banana-pro', 30000, 0, 2],
+      ['mdl-or-gpt54-image-2', 35000, 0, 2],
+      // Video Models (2: Gemini Omni 1.1 & 1.2 via OpenRouter)
+      ['mdl-or-gemini-omni-11-video', 180000, 0, 1],
+      ['mdl-or-gemini-omni-12-video', 250000, 0, 2],
+    ];
+    for (const [id, baseCost, per1kCost, tier] of mediaCalibration) {
+      db.prepare(
+        'UPDATE ai_models SET credit_cost_base = ?, credit_cost_per_1k_tokens = ?, min_plan_tier = ?, is_active = 1, updated_at = ? WHERE id = ?'
+      ).run(baseCost, per1kCost, tier, now, id);
+    }
+
+    // Update Free & Starter plan allowed models so Image & Video Studios work cleanly per tier
+    const freeAllowedV2 = JSON.stringify([
+      'mdl-or-gpt6-luna',
+      'mdl-or-gemini-31-flash-lite',
+      'mdl-or-gemini-38-flash',
+      'mdl-or-gemini-4-hydrogen',
+      'mdl-or-claude-haiku',
+      'mdl-or-grok-420',
+      'mdl-or-nano-banana-2-lite',
+    ]);
+    const starterAllowedV2 = JSON.stringify([
+      'mdl-or-gpt6-luna',
+      'mdl-or-gpt61-terra',
+      'mdl-or-gemini-31-flash-lite',
+      'mdl-or-gemini-38-flash',
+      'mdl-or-gemini-4-hydrogen',
+      'mdl-or-gemini-4-neon',
+      'mdl-or-claude-haiku',
+      'mdl-or-claude-sonnet',
+      'mdl-or-grok-420',
+      'mdl-or-grok-420-multi',
+      'mdl-or-grok-43',
+      'mdl-or-nano-banana-2-lite',
+      'mdl-or-nano-banana-2',
+      'mdl-or-nano-banana-21',
+      'mdl-or-gpt5-image',
+      'mdl-or-gemini-omni-11-video',
+    ]);
+    db.prepare(
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, updated_at = ? WHERE id = 'plan-free'"
+    ).run(freeAllowedV2, now);
+    db.prepare(
+      "UPDATE subscription_plans SET allowed_model_ids_json = ?, updated_at = ? WHERE id = 'plan-starter'"
+    ).run(starterAllowedV2, now);
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('openrouterSeparateImageVideoV1', 'true', now);
+  }
+
+  // One-time migration: Direct OpenRouter USD pass-through credit pools ($1.00 = 10,000 credits) + 60% profit margin
+  const passthroughMigrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'openrouterPassthroughPricingV1'")
+    .get() as { value: string } | undefined;
+
+  if (!passthroughMigrated) {
+    // Sync exact live OpenRouter USD input/output pricing per 1M tokens
+    db.prepare(
+      "UPDATE ai_models SET provider_input_cost_per_1m = 0.825, provider_output_cost_per_1m = 4.125, updated_at = ? WHERE id = 'mdl-or-gemini-38-flash'"
+    ).run(now);
+
+    // Default 60% gross profit margin (2.5x retail multiplier over OpenRouter USD cost; user pays $1 -> 10,000 credits)
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING'
+    ).run('openrouterProfitMarginPercent', String(DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT), now);
+
+    // Align subscription plan monthly credits 1-to-1 with USD ($1.00 = 10,000 retail credits)
+    const updatePlanCredits = db.prepare(
+      'UPDATE subscription_plans SET monthly_credits = ?, features_json = ?, updated_at = ? WHERE id = ?'
+    );
+    updatePlanCredits.run(
+      2500,
+      JSON.stringify([
+        '2,500 monthly credits (OpenRouter direct metering)',
+        '30 daily AI requests',
+        'GPT-6 Luna, Gemini 4 Hydrogen, Claude Haiku 5.5 & Grok 4.20',
+        'AI Chat, Writing & Coding modes',
+      ]),
+      now,
+      'plan-free'
+    );
+    updatePlanCredits.run(
+      90000,
+      JSON.stringify([
+        '90,000 monthly credits ($9 direct OpenRouter balance)',
+        '150 daily AI requests',
+        'GPT-6.1 Terra, Gemini 4 Neon, Claude Sonnet 5.5 & Grok 4.3',
+        '10 MB file assistant uploads & Image Studio',
+      ]),
+      now,
+      'plan-starter'
+    );
+    updatePlanCredits.run(
+      290000,
+      JSON.stringify([
+        '290,000 monthly credits ($29 direct OpenRouter balance)',
+        '500 daily AI requests',
+        'All Frontier Models: GPT-6.2 Astra Pro, Gemini 4 Carbon, Claude Mythos 5.2 & Grok 4.7',
+        'Priority Image (up to 4K) & Video Generation Studios',
+      ]),
+      now,
+      'plan-pro'
+    );
+    updatePlanCredits.run(
+      790000,
+      JSON.stringify([
+        '790,000 monthly credits ($79 direct OpenRouter balance)',
+        '2,000 daily AI requests',
+        'Unrestricted ChatGPT, Gemini, Claude, Grok & Media Studio suite',
+        '50 MB document analysis & priority support',
+      ]),
+      now,
+      'plan-business'
+    );
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('defaultFreeCredits', '2500', now);
+
+    db.prepare(
+      "UPDATE users SET credits_balance = 2500, updated_at = ? WHERE plan_id = 'plan-free' AND credits_balance >= 200000"
+    ).run(now);
+
+    db.prepare(
+      'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run('openrouterPassthroughPricingV1', 'true', now);
+  }
+
+  // One-time migration: BD-friendly $0/$3/$8/$20 packages (100K/1.5M/4M/10M credits @ 500,000 cr = $1.00)
+  // + strict Tier 3 Business-only lock on $12-$24/1M flagship chat & premium media models
+  const costOptPackagesMigrated = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'openrouterCostOptPackagesV1'")
+    .get() as { value: string } | undefined;
+
+  if (!costOptPackagesMigrated) {
+    const tier0Models = [
+      'mdl-or-gpt6-luna',
+      'mdl-or-gemini-31-flash-lite',
+      'mdl-or-claude-haiku',
+      'mdl-or-grok-420',
+      'mdl-or-nano-banana-2-lite',
+    ];
+    const tier1Models = [
+      'mdl-or-gpt61-terra',
+      'mdl-or-gemini-38-flash',
+      'mdl-or-gemini-4-hydrogen',
+      'mdl-or-grok-420-multi',
+      'mdl-or-grok-43',
+      'mdl-or-nano-banana-2',
+      'mdl-or-nano-banana-21',
+    ];
+    const tier2Models = [
+      'mdl-or-gpt62-sol',
+      'mdl-or-gemini-4-neon',
+      'mdl-or-claude-sonnet',
+      'mdl-or-grok-47',
+      'mdl-or-gpt5-image',
+      'mdl-or-gemini-omni-11-video',
+    ];
+    const tier3BusinessOnlyModels = [
+      'mdl-or-gpt62-astra',
+      'mdl-or-gpt62-astra-pro',
+      'mdl-or-gemini-4-carbon',
+      'mdl-or-claude-opus',
+      'mdl-or-claude-fable',
+      'mdl-or-claude-mythos',
+      'mdl-or-nano-banana-pro',
+      'mdl-or-gpt54-image-2',
+      'mdl-or-gemini-omni-12-video',
+    ];
+
+    const setModelTier = db.prepare(
+      'UPDATE ai_models SET min_plan_tier = ?, updated_at = ? WHERE id = ?'
+    );
+    const applyTiersTx = db.transaction(() => {
+      for (const id of tier0Models) setModelTier.run(0, now, id);
+      for (const id of tier1Models) setModelTier.run(1, now, id);
+      for (const id of tier2Models) setModelTier.run(2, now, id);
+      for (const id of tier3BusinessOnlyModels) setModelTier.run(3, now, id);
+    });
+    applyTiersTx();
+
+    const updatePlanFull = db.prepare(`
+      UPDATE subscription_plans
+      SET monthly_price_usd = ?,
+          yearly_price_usd = ?,
+          monthly_credits = ?,
+          max_output_tokens = ?,
+          daily_request_limit = ?,
+          allowed_model_ids_json = ?,
+          features_json = ?,
+          updated_at = ?
+      WHERE id = ?
+    `);
+
+    const freeAllowlist = JSON.stringify(tier0Models);
+    const starterAllowlist = JSON.stringify([...tier0Models, ...tier1Models]);
+    const proAllowlist = JSON.stringify([...tier0Models, ...tier1Models, ...tier2Models]);
+    const businessAllowlist = JSON.stringify(['*']);
+
+    const applyPlansTx = db.transaction(() => {
+      updatePlanFull.run(
+        0,
+        0,
+        100_000,
+        1024,
+        30,
+        freeAllowlist,
+        JSON.stringify([
+          '100,000 monthly credits (Smart Auto-Saver)',
+          '30 daily AI requests · up to 1,024 output tokens',
+          'GPT-6 Luna, Gemini 3.1 Flash Lite, Claude Haiku 5.5 & Grok 4.20',
+          'AI Chat, Writing, Coding & Nano Banana 2 Lite',
+        ]),
+        now,
+        'plan-free'
+      );
+
+      updatePlanFull.run(
+        3,
+        29,
+        1_500_000,
+        1536,
+        150,
+        starterAllowlist,
+        JSON.stringify([
+          '1,500,000 (1.5M) monthly credits',
+          '150 daily AI requests · up to 1,536 output tokens',
+          'Medium models: GPT-6.1 Terra, Gemini 4 Hydrogen, Gemini 3.8 Flash & Grok 4.3',
+          'Image Studio (Nano Banana 2 & 2.1) + 10 MB file assistant',
+        ]),
+        now,
+        'plan-starter'
+      );
+
+      updatePlanFull.run(
+        8,
+        77,
+        4_000_000,
+        3072,
+        500,
+        proAllowlist,
+        JSON.stringify([
+          '4,000,000 (4M) monthly credits',
+          '500 daily AI requests · up to 3,072 output tokens',
+          'Pro models: GPT-6.2 Sol, Gemini 4 Neon, Claude Sonnet 5.5 & Grok 4.7',
+          'GPT-5 Image & Gemini Omni 1.1 Video Studio + 25 MB uploads',
+        ]),
+        now,
+        'plan-pro'
+      );
+
+      updatePlanFull.run(
+        20,
+        192,
+        10_000_000,
+        8192,
+        2000,
+        businessAllowlist,
+        JSON.stringify([
+          '10,000,000 (10M) monthly credits',
+          '2,000 daily AI requests · extended output limits',
+          'ALL Ultra-Flagship Models: GPT-6.2 Astra Pro, Gemini 4 Carbon, Claude Opus/Fable/Mythos',
+          'Full 4K Image Pro, GPT-5.4 Image 2 & Omni 1.2 Video + 50 MB uploads',
+        ]),
+        now,
+        'plan-business'
+      );
+
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('defaultFreeCredits', '100000', now);
+
+      // Migrate legacy 10k/$1 balances cleanly to the new 500k/$1 scale
+      db.prepare(
+        "UPDATE users SET credits_balance = 100000, updated_at = ? WHERE plan_id = 'plan-free' AND credits_balance > 0 AND credits_balance <= 2500"
+      ).run(now);
+      db.prepare(
+        "UPDATE users SET credits_balance = 1500000, updated_at = ? WHERE plan_id = 'plan-starter' AND credits_balance > 0 AND credits_balance <= 90000"
+      ).run(now);
+      db.prepare(
+        "UPDATE users SET credits_balance = 4000000, updated_at = ? WHERE plan_id = 'plan-pro' AND credits_balance > 0 AND credits_balance <= 290000"
+      ).run(now);
+      db.prepare(
+        "UPDATE users SET credits_balance = 10000000, updated_at = ? WHERE plan_id = 'plan-business' AND credits_balance > 0 AND credits_balance <= 790000"
+      ).run(now);
+
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('openrouterCostOptPackagesV1', 'true', now);
+    });
+    applyPlansTx();
+  }
+
+  // One-time migration: Align image model fallback unit USD costs with live OpenRouter per-image pricing
+  // so 1.5x media billing never under-reserves credits on 1K/2K/4K generations
+  const imageCostSynced = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'imageFallbackCostSyncV1'")
+    .get() as { value: string } | undefined;
+
+  if (!imageCostSynced) {
+    const updateImgCost = db.prepare(
+      'UPDATE ai_models SET provider_input_cost_per_1m = ?, provider_output_cost_per_1m = ?, updated_at = ? WHERE id = ?'
+    );
+    const imgCostTx = db.transaction(() => {
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-nano-banana-2-lite'); // ~$0.039/1K
+      updateImgCost.run(0.07, 0.07, now, 'mdl-or-nano-banana-2'); // ~$0.067/1K
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-nano-banana-21'); // ~$0.039/1K
+      updateImgCost.run(0.05, 0.05, now, 'mdl-or-gpt5-image'); // ~$0.042/medium
+      updateImgCost.run(0.14, 0.14, now, 'mdl-or-nano-banana-pro'); // ~$0.134/1K (4K scaled 1.8x)
+      updateImgCost.run(0.04, 0.04, now, 'mdl-or-gpt54-image-2'); // ~$0.032/medium
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('imageFallbackCostSyncV1', 'true', now);
+    });
+    imgCostTx();
+  }
+
+  // One-time migration: Budget-friendly high-value packages with progressive volume bonuses (+20% / +33% / +50%)
+  const valuePackagesV2 = db
+    .prepare("SELECT value FROM system_settings WHERE key = 'openrouterValuePackagesV2'")
+    .get() as { value: string } | undefined;
+
+  if (!valuePackagesV2) {
+    const updatePlanValue = db.prepare(`
+      UPDATE subscription_plans
+      SET target_audience = ?,
+          monthly_price_usd = ?,
+          yearly_price_usd = ?,
+          monthly_credits = ?,
+          max_output_tokens = ?,
+          max_file_size_mb = ?,
+          daily_request_limit = ?,
+          features_json = ?,
+          updated_at = ?
+      WHERE id = ?
+    `);
+
+    const v2Tx = db.transaction(() => {
+      updatePlanValue.run(
+        'For students & everyday AI exploration',
+        0,
+        0,
+        150_000,
+        2048,
+        5,
+        30,
+        JSON.stringify([
+          '150,000 monthly credits (Smart Auto-Saver)',
+          '30 daily AI requests · up to 2,048 output tokens',
+          'GPT-6 Luna, Gemini 3.1 Flash Lite, Claude Haiku 5.5 & Grok 4.20',
+          'Chat, Writing, Coding & Nano Banana 2 Lite images',
+        ]),
+        now,
+        'plan-free'
+      );
+
+      updatePlanValue.run(
+        'Best budget pack for creators & daily builders',
+        2.5,
+        24,
+        1_500_000,
+        4096,
+        15,
+        200,
+        JSON.stringify([
+          '1,500,000 (1.5M) monthly credits (+20% bonus value)',
+          '200 daily AI requests · up to 4,096 output tokens',
+          'GPT-6.1 Terra, Gemini 3.8 Flash, Gemini 4 Hydrogen & Grok 4.3',
+          'Image Studio (Nano Banana 2 & 2.1) + 15 MB uploads',
+        ]),
+        now,
+        'plan-starter'
+      );
+
+      updatePlanValue.run(
+        'Most popular for engineers & power creators',
+        7.5,
+        72,
+        5_000_000,
+        8192,
+        30,
+        600,
+        JSON.stringify([
+          '5,000,000 (5M) monthly credits (+33% bonus value)',
+          '600 daily AI requests · up to 8,192 output tokens',
+          'GPT-6.2 Sol, Claude Sonnet 5.5, Gemini 4 Neon & Grok 4.7',
+          'GPT-5 Image & Gemini Omni 1.1 Video Studio + 30 MB uploads',
+        ]),
+        now,
+        'plan-pro'
+      );
+
+      updatePlanValue.run(
+        'Unrestricted frontier AI for teams & heavy work',
+        18,
+        172,
+        13_500_000,
+        16384,
+        50,
+        2500,
+        JSON.stringify([
+          '13,500,000 (13.5M) monthly credits (+50% bonus value)',
+          '2,500 daily AI requests · up to 16,384 output tokens',
+          'ALL Ultra-Flagships: GPT-6.2 Astra Pro, Claude Opus/Fable/Mythos & Gemini 4 Carbon',
+          '4K Pro Image, GPT-5.4 Image 2 & Omni 1.2 Video + 50 MB uploads',
+        ]),
+        now,
+        'plan-business'
+      );
+
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('defaultFreeCredits', '150000', now);
+
+      db.prepare(
+        "UPDATE users SET credits_balance = 150000, updated_at = ? WHERE plan_id = 'plan-free' AND credits_balance = 100000"
+      ).run(now);
+
+      db.prepare(
+        'INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('openrouterValuePackagesV2', 'true', now);
+    });
+    v2Tx();
+  }
+
+  // Ensure users whose default_model_id pointed to a paused/removed model fall back cleanly to GPT-6 Luna
+  db.prepare(
+    `UPDATE users SET default_model_id = 'mdl-or-gpt6-luna'
      WHERE default_model_id NOT IN (
        SELECT m.id FROM ai_models m
        JOIN ai_providers p ON p.id = m.provider_id
@@ -1356,7 +2048,7 @@ function seedInitialCatalog(): void {
      )`
   ).run();
   db.prepare(
-    `UPDATE system_settings SET value = 'mdl-or-free-router', updated_at = ?
+    `UPDATE system_settings SET value = 'mdl-or-gpt6-luna', updated_at = ?
      WHERE key = 'defaultNewUserModelId'
        AND value NOT IN (
          SELECT m.id FROM ai_models m
@@ -1376,7 +2068,7 @@ function seedInitialCatalog(): void {
       ['tagline', 'One Workspace. Multiple AI Models.'],
       ['supportEmail', 'support@sostaai.com'],
       ['allowRegistration', 'true'],
-      ['defaultFreeCredits', '250000'],
+      ['defaultFreeCredits', '100000'],
       ['maintenanceMode', 'false'],
     ];
     const tx = db.transaction(() => {
@@ -1472,7 +2164,11 @@ export function getRuntimeConfig() {
     imageStudioEnabled: raw.imageStudioEnabled !== 'false',
     videoStudioEnabled: raw.videoStudioEnabled !== 'false',
     fileUploadEnabled: raw.fileUploadEnabled !== 'false',
-    defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-or-free-router',
+    defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-or-gpt6-luna',
+    openrouterProfitMarginPercent: clampProfitMarginPercent(
+      raw.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
+    ),
+    smartBrainMode: parseSmartBrainRoutingMode(raw.smartBrainMode),
     globalSystemPrompt: raw.globalSystemPrompt?.trim() || '',
     providerFamilyVisibility: parseProviderFamilyVisibility(raw.providerFamilyVisibility),
     promoCampaign: getPromoCampaignConfig(),

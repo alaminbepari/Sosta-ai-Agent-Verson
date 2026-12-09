@@ -1,4 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
+import type { AgentToolName } from '../shared/agentPipeline';
+import type { AgentToolDefinition } from './agentTools';
 import type {
   AttachmentPayload,
   ImageAspectRatio,
@@ -14,6 +16,7 @@ import {
   parseFriendlyProviderError,
   parseOpenRouterAffordableTokens,
   resolveEffectiveOpenRouterMaxTokens,
+  shouldUseOpenRouterCacheControl,
 } from '../shared/billingLogic';
 
 export interface RouterMessage {
@@ -30,6 +33,7 @@ export interface StreamCompletionParams {
   messages: RouterMessage[];
   systemInstruction: string;
   maxOutputTokens: number;
+  reasoningEffort?: 'low' | 'medium' | 'high';
   maxRetries: number;
   signal: AbortSignal;
   onChunk: (deltaText: string) => void;
@@ -39,6 +43,7 @@ export interface StreamCompletionResult {
   fullText: string;
   inputTokens: number;
   outputTokens: number;
+  providerCostUsd?: number;
 }
 
 const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
@@ -49,6 +54,14 @@ const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
     'OPEN_ROUTER_API_KEY',
     'OPENROUTER_KEY',
     'OPENROUTER',
+  ],
+  GEMINI_API_KEY: [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+    'GEMINI_KEY',
+    'Gemini_Api',
+    'GEMINI_API',
   ],
   OPENAI_API_KEY: [
     'OPENAI_API_KEY',
@@ -61,29 +74,72 @@ const PROVIDER_ENV_ALIASES: Record<string, string[]> = {
     'Open_AI',
     'OPENAI',
   ],
+  ANTHROPIC_API_KEY: [
+    'ANTHROPIC_API_KEY',
+    'CLAUDE_API_KEY',
+    'ANTHROPIC_KEY',
+    'CLAUDE_KEY',
+    'Claude_Api',
+    'ANTHROPIC',
+  ],
+  DEEPSEEK_API_KEY: ['DEEPSEEK_API_KEY', 'DEEPSEEK_KEY', 'DEEPSEEK'],
+  XAI_API_KEY: ['XAI_API_KEY', 'GROK_API_KEY', 'X_AI_API_KEY', 'XAI_KEY'],
+  MISTRAL_API_KEY: ['MISTRAL_API_KEY', 'MISTRAL_KEY'],
+  GROQ_API_KEY: ['GROQ_API_KEY', 'GROQ_KEY'],
+  TOGETHER_API_KEY: ['TOGETHER_API_KEY', 'TOGETHER_KEY'],
+  PERPLEXITY_API_KEY: ['PERPLEXITY_API_KEY', 'PPLX_API_KEY'],
 };
+
+function cleanApiKeyValue(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  // Strip accidental surrounding quotes from .env or Secrets paste
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip accidental "Bearer " prefix
+  if (/^bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  }
+  if (!cleaned || cleaned.length <= 6 || cleaned.startsWith('MY_')) {
+    return undefined;
+  }
+  return cleaned;
+}
 
 export function resolveProviderApiKey(
   envKeyName: string,
   envSource: Record<string, string | undefined> = process.env
 ): string | undefined {
   const candidates = PROVIDER_ENV_ALIASES[envKeyName] ?? [envKeyName];
+  const matchedValues: string[] = [];
+
   for (const name of candidates) {
-    const val = envSource[name]?.trim();
-    if (val && val.length > 6 && !val.startsWith('MY_')) {
-      return val;
-    }
+    const val = cleanApiKeyValue(envSource[name]);
+    if (val) matchedValues.push(val);
   }
   const lowerCandidates = new Set(candidates.map((c) => c.toLowerCase()));
   for (const [k, rawVal] of Object.entries(envSource)) {
     if (lowerCandidates.has(k.toLowerCase())) {
-      const val = rawVal?.trim();
-      if (val && val.length > 6 && !val.startsWith('MY_')) {
-        return val;
+      const val = cleanApiKeyValue(rawVal);
+      if (val && !matchedValues.includes(val)) {
+        matchedValues.push(val);
       }
     }
   }
-  return undefined;
+
+  if (matchedValues.length === 0) return undefined;
+
+  // For OpenRouter, always prioritize a genuine sk-or- key if multiple aliases exist
+  if (envKeyName === 'OPENROUTER_API_KEY') {
+    const openRouterKey = matchedValues.find((v) => v.startsWith('sk-or-'));
+    if (openRouterKey) return openRouterKey;
+  }
+
+  return matchedValues[0];
 }
 
 export function isProviderEnvConfigured(envKeyName: string): boolean {
@@ -115,9 +171,13 @@ export function buildModeSystemInstruction(
     return `${base} You are operating in AI Writing mode. Adopt a "${tone}" tone, structure the output as a "${format}", and tailor clarity and vocabulary for "${audience}".`;
   }
   if (mode === 'coding') {
-    const language = modeOptions?.language || 'TypeScript';
-    const task = modeOptions?.task || 'Build & Architect';
-    return `${base} You are operating in AI Coding mode. Primary language/stack: ${language}. Focus task: ${task}. Write clean, production-grade code with concise architectural explanations and edge-case handling.`;
+    const language = modeOptions?.language?.trim();
+    const task = modeOptions?.task?.trim();
+    const scopeLine =
+      language || task
+        ? `Primary stack: ${language || 'Next.js App Router (TypeScript + Tailwind CSS)'}. Focus: ${task || 'Build & Architect'}.`
+        : 'Default stack: Next.js App Router + React + TypeScript + Tailwind CSS (unless the user explicitly requests plain HTML, Python, SQL, or another stack).';
+    return `${base} You are operating in AI Coding & Live Artifact Canvas mode. ${scopeLine} NEXT.JS CANVAS LIVE PREVIEW & FULL PROJECT DOWNLOAD: The user's Artifact Canvas compiles multi-file Next.js App Router projects live in the browser AND auto-packages the full runnable project (package.json, next.config.mjs, tsconfig.json, postcss.config.mjs, app/layout.tsx, app/globals.css, app/page.tsx, components/*) for 1-click ZIP download, while the chat pane shows ONLY your explanation (code fences are automatically routed to the Canvas—NEVER tell the user to inspect code in chat). Structure EVERY coding response cleanly as: (1) One brief sentence confirming what you are building, (2) Complete, untruncated fenced code blocks tagged with exact relative paths like \`\`\`tsx:components/Navbar.tsx\`, \`\`\`css:app/globals.css\`, and \`\`\`tsx:app/page.tsx\` ('use client'; on interactive components, Tailwind CSS, lucide-react, framer-motion, recharts, next/link, next/image, matching '@/components/...' imports), and (3) After the code blocks, a clear, concise summary ("What Was Built") with short bullet points describing the implemented features and layout in the user's detected language.`;
   }
   if (mode === 'file') {
     return `${base} You are operating in File Assistant mode. Analyze attached documents, source code, CSV/JSON datasets, and images with high factual precision, citing specific lines, fields, or observations from the uploaded content.`;
@@ -130,8 +190,8 @@ async function sleep(ms: number): Promise<void> {
 }
 
 function getGeminiClient(apiVersion?: 'v1' | 'v1beta'): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.startsWith('MY_')) {
+  const apiKey = resolveProviderApiKey('GEMINI_API_KEY');
+  if (!apiKey) {
     throw new Error(
       'Google Gemini API key is not configured on the server. Configure GEMINI_API_KEY in Settings > Secrets.'
     );
@@ -292,15 +352,32 @@ async function streamOpenAICompatible(
   apiKey: string
 ): Promise<StreamCompletionResult> {
   const endpoint = `${params.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const useCacheControl =
+    params.providerSlug === 'openrouter' && shouldUseOpenRouterCacheControl(params.modelKey);
+  const cacheBreakpointIdx =
+    useCacheControl && params.messages.length >= 3 ? params.messages.length - 2 : -1;
+
   const formattedMessages = [
-    { role: 'system', content: params.systemInstruction },
-    ...params.messages.map((m) => {
+    useCacheControl && params.systemInstruction
+      ? {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: params.systemInstruction,
+              cache_control: { type: 'ephemeral' },
+            },
+          ],
+        }
+      : { role: 'system', content: params.systemInstruction },
+    ...params.messages.map((m, idx) => {
       const textAttachments = (m.attachments ?? [])
         .filter((a) => a.kind === 'text' && a.textContent)
         .map((a) => `[Attached file: ${a.name}]\n${a.textContent?.slice(0, 40000)}`)
         .join('\n\n');
       const combinedText = [textAttachments, m.content].filter(Boolean).join('\n\n');
       const imageAttachments = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataBase64);
+      const isBreakpoint = idx === cacheBreakpointIdx && combinedText.length > 0;
 
       if (imageAttachments.length > 0 && (params.providerSlug === 'openai' || params.providerSlug === 'openrouter')) {
         return {
@@ -310,8 +387,16 @@ async function streamOpenAICompatible(
               type: 'image_url',
               image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
             })),
-            { type: 'text', text: combinedText },
+            isBreakpoint
+              ? { type: 'text', text: combinedText, cache_control: { type: 'ephemeral' } }
+              : { type: 'text', text: combinedText },
           ],
+        };
+      }
+      if (isBreakpoint) {
+        return {
+          role: m.role,
+          content: [{ type: 'text', text: combinedText, cache_control: { type: 'ephemeral' } }],
         };
       }
       return { role: m.role, content: combinedText };
@@ -329,14 +414,24 @@ async function streamOpenAICompatible(
 
   const initialMaxTokens =
     params.providerSlug === 'openrouter'
-      ? resolveEffectiveOpenRouterMaxTokens(params.maxOutputTokens)
+      ? resolveEffectiveOpenRouterMaxTokens(
+          params.maxOutputTokens,
+          Math.min(4096, Math.max(1024, params.maxOutputTokens))
+        )
       : params.maxOutputTokens;
 
   const usesCompletionTokensParam =
     params.providerSlug === 'openai' &&
     /^(o1|o3|o4|gpt-5)/i.test(params.modelKey);
 
-  const sendCompletionRequest = async (maxTokens: number) => {
+  const supportsOpenRouterReasoningEffort =
+    params.providerSlug === 'openrouter' &&
+    Boolean(params.reasoningEffort) &&
+    /(thinking|reason|o1|o3|o4|gpt-5|gpt-6|deepseek-r1|gemini-2\.5|gemini-3|gemini-4|claude-(3\.7|4|5)|grok-4)/i.test(
+      params.modelKey
+    );
+
+  const sendCompletionRequest = async (maxTokens: number, includeReasoning: boolean) => {
     const payload: Record<string, unknown> = {
       model: params.modelKey,
       messages: formattedMessages,
@@ -347,8 +442,14 @@ async function streamOpenAICompatible(
     } else {
       payload.max_tokens = maxTokens;
     }
-    if (params.providerSlug === 'openai') {
+    if (params.providerSlug === 'openai' || params.providerSlug === 'openrouter') {
       payload.stream_options = { include_usage: true };
+    }
+    if (params.providerSlug === 'openrouter') {
+      payload.usage = { include: true };
+      if (includeReasoning && params.reasoningEffort) {
+        payload.reasoning = { effort: params.reasoningEffort };
+      }
     }
     return fetch(endpoint, {
       method: 'POST',
@@ -358,17 +459,40 @@ async function streamOpenAICompatible(
     });
   };
 
+  let includeReasoning = supportsOpenRouterReasoningEffort;
   let currentMaxTokens = initialMaxTokens;
-  let response = await sendCompletionRequest(currentMaxTokens);
+  let response = await sendCompletionRequest(currentMaxTokens, includeReasoning);
+
+  // If an upstream model rejects the optional `reasoning` parameter with 400, retry once cleanly without it.
+  if (!response.ok && response.status === 400 && includeReasoning) {
+    const errText = await response.text().catch(() => '');
+    if (/reasoning/i.test(errText)) {
+      includeReasoning = false;
+      response = await sendCompletionRequest(currentMaxTokens, false);
+    } else {
+      const friendly = parseFriendlyProviderError(errText, 'chat');
+      throw new Error(
+        friendly && friendly !== errText
+          ? friendly
+          : `Upstream ${params.providerSlug} error (400): ${errText.slice(0, 260)}`
+      );
+    }
+  }
 
   // If OpenRouter rejects with 402 due to max_tokens exceeding remaining credit budget,
   // automatically retry once with the safe affordable token budget.
-  if (!response.ok && response.status === 402 && params.providerSlug === 'openrouter') {
+  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
     const errText = await response.text().catch(() => '');
     const affordableBudget = parseOpenRouterAffordableTokens(errText);
-    if (affordableBudget && affordableBudget < currentMaxTokens) {
-      currentMaxTokens = affordableBudget;
-      response = await sendCompletionRequest(currentMaxTokens);
+    const nextCap =
+      affordableBudget && affordableBudget < currentMaxTokens
+        ? affordableBudget
+        : currentMaxTokens > 1024
+        ? Math.max(1024, Math.floor(currentMaxTokens / 2))
+        : null;
+    if (nextCap && nextCap < currentMaxTokens) {
+      currentMaxTokens = nextCap;
+      response = await sendCompletionRequest(currentMaxTokens, includeReasoning);
     } else {
       throw new Error(parseFriendlyProviderError(errText, 'chat'));
     }
@@ -392,6 +516,7 @@ async function streamOpenAICompatible(
   let fullText = '';
   let inputTokens = 0;
   let outputTokens = 0;
+  let providerCostUsd: number | undefined;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -408,7 +533,7 @@ async function streamOpenAICompatible(
       try {
         const parsed = JSON.parse(dataStr) as {
           choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
+          usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
         };
         const delta = parsed.choices?.[0]?.delta?.content ?? '';
         if (delta) {
@@ -418,6 +543,9 @@ async function streamOpenAICompatible(
         if (parsed.usage) {
           inputTokens = parsed.usage.prompt_tokens ?? inputTokens;
           outputTokens = parsed.usage.completion_tokens ?? outputTokens;
+          if (typeof parsed.usage.cost === 'number' && Number.isFinite(parsed.usage.cost) && parsed.usage.cost > 0) {
+            providerCostUsd = parsed.usage.cost;
+          }
         }
       } catch {
         // Ignore partial keepalive frames
@@ -434,7 +562,7 @@ async function streamOpenAICompatible(
     outputTokens = estimateTokenCount(fullText);
   }
 
-  return { fullText, inputTokens, outputTokens };
+  return { fullText, inputTokens, outputTokens, providerCostUsd };
 }
 
 async function streamAnthropic(
@@ -535,8 +663,20 @@ async function streamAnthropic(
 export async function routeStreamingCompletion(
   params: StreamCompletionParams
 ): Promise<StreamCompletionResult> {
+  const isOpenRouterGeminiModel =
+    params.providerSlug === 'openrouter' &&
+    params.modelKey.trim().toLowerCase().startsWith('google/gemini');
+  const hasDirectGeminiKey = Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+
   const apiKey = resolveProviderApiKey(params.envKeyName);
   if (!apiKey) {
+    if (isOpenRouterGeminiModel && hasDirectGeminiKey) {
+      return await streamGoogleGemini({
+        ...params,
+        providerSlug: 'google',
+        modelKey: params.modelKey.replace(/^google\//i, ''),
+      });
+    }
     throw new Error(
       `${params.providerSlug.toUpperCase()} provider is not configured on this server (${params.envKeyName} is unset). Switch to an active provider such as Google Gemini or configure ${params.envKeyName} in your server environment.`
     );
@@ -561,6 +701,20 @@ export async function routeStreamingCompletion(
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      const isOpenRouterAuthOrLimit =
+        isOpenRouterGeminiModel &&
+        hasDirectGeminiKey &&
+        (msg.includes('(401)') ||
+          msg.toLowerCase().includes('invalid, revoked, or expired') ||
+          msg.toLowerCase().includes('user not found') ||
+          msg.toLowerCase().includes('credit or monthly spending limit'));
+      if (isOpenRouterAuthOrLimit) {
+        return await streamGoogleGemini({
+          ...params,
+          providerSlug: 'google',
+          modelKey: params.modelKey.replace(/^google\//i, ''),
+        });
+      }
       const isTransient = msg.includes('429') || msg.includes('503') || msg.includes('502');
       attempt += 1;
       if (!isTransient || attempt >= maxAttempts) {
@@ -582,7 +736,7 @@ export async function routeImageGeneration(params: {
   imageSize?: ImageResolution;
   referenceImage?: { dataBase64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' };
   useGoogleSearch?: boolean;
-}): Promise<{ imageDataUrl: string; revisedPrompt?: string }> {
+}): Promise<{ imageDataUrl: string; revisedPrompt?: string; providerCostUsd?: number }> {
   if (params.providerSlug === 'openrouter') {
     const apiKey = resolveProviderApiKey('OPENROUTER_API_KEY');
     if (!apiKey) {
@@ -614,6 +768,7 @@ export async function routeImageGeneration(params: {
     const body: Record<string, unknown> = {
       model: params.modelKey,
       modalities: ['image', 'text'],
+      usage: { include: true },
       messages: [
         {
           role: 'user',
@@ -642,16 +797,20 @@ export async function routeImageGeneration(params: {
       throw new Error(parseFriendlyProviderError(txt || `OpenRouter Image error (${res.status})`, 'image'));
     }
 
-    const json = (await res.json()) as unknown;
+    const json = (await res.json()) as { usage?: { cost?: number } };
     const extracted = extractOpenRouterImageUrl(json);
     if (!extracted.imageUrl) {
       throw new Error(
         'OpenRouter model did not return image bytes. Verify that your OpenRouter account has credit balance and the selected model supports image output.'
       );
     }
+    const rawCost = json?.usage?.cost;
+    const providerCostUsd =
+      typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : undefined;
     return {
       imageDataUrl: extracted.imageUrl,
       revisedPrompt: extracted.revisedPrompt,
+      providerCostUsd,
     };
   }
 
@@ -774,6 +933,7 @@ export async function routeImageGeneration(params: {
 
 export async function routeVideoGeneration(params: {
   providerSlug: ProviderSlug;
+  baseUrl?: string;
   modelKey: string;
   prompt: string;
   aspectRatio: '16:9' | '9:16';
@@ -783,18 +943,184 @@ export async function routeVideoGeneration(params: {
   endFrameImage?: { dataBase64: string; mimeType: string };
   previousInteractionId?: string;
   signal?: AbortSignal;
-}): Promise<{ videoDataUrl: string; mimeType: string; interactionId: string; duration: '5s' | '8s' | '10s' | '15s' }> {
-  if (params.providerSlug !== 'google') {
+}): Promise<{
+  videoDataUrl: string;
+  mimeType: string;
+  interactionId: string;
+  duration: '5s' | '8s' | '10s' | '15s';
+  providerCostUsd?: number;
+}> {
+  if (params.providerSlug !== 'google' && params.providerSlug !== 'openrouter') {
     throw new Error(`Provider ${params.providerSlug} does not support video generation.`);
   }
-
-  const ai = getGeminiClient();
 
   const hasStart = Boolean(params.referenceImage);
   const hasEnd = Boolean(params.endFrameImage);
   // Keyframe interpolation (start + end frame) supports durations up to 10s
   const effectiveDuration: '5s' | '8s' | '10s' | '15s' =
     hasStart && hasEnd && params.duration === '15s' ? '10s' : params.duration;
+
+  if (params.providerSlug === 'openrouter') {
+    const openRouterKey = resolveProviderApiKey('OPENROUTER_API_KEY');
+    const geminiKey = resolveProviderApiKey('GEMINI_API_KEY');
+    const baseUrl = (params.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+
+    if (openRouterKey) {
+      const contentParts: Array<
+        { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+      > = [];
+      if (params.referenceImage) {
+        contentParts.push({
+          type: 'image_url',
+          image_url: {
+            url: `data:${params.referenceImage.mimeType};base64,${params.referenceImage.dataBase64}`,
+          },
+        });
+      }
+      if (params.endFrameImage) {
+        contentParts.push({
+          type: 'image_url',
+          image_url: {
+            url: `data:${params.endFrameImage.mimeType};base64,${params.endFrameImage.dataBase64}`,
+          },
+        });
+      }
+      const frameGuidance =
+        hasStart && hasEnd
+          ? 'Use the first image as the opening frame and smoothly transition to the second image as the final frame. '
+          : hasEnd
+          ? 'Build the motion smoothly so the clip finishes on the provided ending frame. '
+          : '';
+      const promptText = `${frameGuidance}${params.prompt}`.trim();
+      contentParts.push({
+        type: 'text',
+        text: promptText,
+      });
+
+      try {
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openRouterKey}`,
+            'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+            'X-Title': 'SostaAI',
+          },
+          body: JSON.stringify({
+            model: params.modelKey,
+            modalities: ['video', 'text'],
+            usage: { include: true },
+            messages: [
+              {
+                role: 'user',
+                content: contentParts.length > 1 ? contentParts : promptText,
+              },
+            ],
+            video_config: {
+              aspect_ratio: params.aspectRatio,
+              duration: effectiveDuration,
+              resolution: params.resolution,
+            },
+          }),
+          signal: params.signal,
+        });
+
+        if (res.ok) {
+          const json = (await res.json()) as {
+            id?: string;
+            usage?: { cost?: number };
+            choices?: Array<{
+              message?: {
+                videos?: Array<{ video_url?: { url?: string } | string; url?: string; data?: string; mime_type?: string }>;
+                content?:
+                  | string
+                  | Array<{
+                      type?: string;
+                      video_url?: { url?: string } | string;
+                      inline_data?: { mime_type?: string; data?: string };
+                    }>;
+              };
+            }>;
+          };
+          const msg = json.choices?.[0]?.message;
+          let videoUrl: string | null = null;
+          let mimeType = 'video/mp4';
+
+          if (Array.isArray(msg?.videos)) {
+            for (const v of msg.videos) {
+              if (v.data) {
+                mimeType = v.mime_type || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${v.data}`;
+                break;
+              }
+              const rawUrl =
+                typeof v.video_url === 'string' ? v.video_url : v.video_url?.url || v.url;
+              if (rawUrl) {
+                videoUrl = rawUrl;
+                break;
+              }
+            }
+          }
+
+          if (!videoUrl && Array.isArray(msg?.content)) {
+            for (const part of msg.content) {
+              if (part.inline_data?.data) {
+                mimeType = part.inline_data.mime_type || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${part.inline_data.data}`;
+                break;
+              }
+              const rawUrl =
+                typeof part.video_url === 'string' ? part.video_url : part.video_url?.url;
+              if (rawUrl) {
+                videoUrl = rawUrl;
+                break;
+              }
+            }
+          }
+
+          if (videoUrl) {
+            if (videoUrl.startsWith('http://') || videoUrl.startsWith('https://')) {
+              const dlRes = await fetch(videoUrl, { signal: params.signal });
+              if (dlRes.ok) {
+                const buf = Buffer.from(await dlRes.arrayBuffer());
+                mimeType = dlRes.headers.get('content-type') || 'video/mp4';
+                videoUrl = `data:${mimeType};base64,${buf.toString('base64')}`;
+              }
+            }
+            const rawCost = json?.usage?.cost;
+            const providerCostUsd =
+              typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > 0
+                ? rawCost
+                : undefined;
+            return {
+              videoDataUrl: videoUrl,
+              mimeType,
+              interactionId: json.id || '',
+              duration: effectiveDuration,
+              providerCostUsd,
+            };
+          }
+        } else if (!geminiKey) {
+          const txt = await res.text().catch(() => '');
+          throw new Error(parseFriendlyProviderError(txt || `OpenRouter Video error (${res.status})`, 'video'));
+        }
+      } catch (err) {
+        if (!geminiKey || params.signal?.aborted) {
+          throw err instanceof Error ? err : new Error(formatProviderError(err));
+        }
+      }
+    }
+
+    if (!geminiKey) {
+      throw new Error(
+        openRouterKey
+          ? 'OpenRouter video model did not return video bytes. Verify your OpenRouter account credits or configure GEMINI_API_KEY as a fallback.'
+          : 'OPENROUTER_API_KEY is not configured on this server. Add your OpenRouter API key in Settings > Secrets.'
+      );
+    }
+  }
+
+  const ai = getGeminiClient();
 
   let inputPayload:
     | string
@@ -833,9 +1159,11 @@ export async function routeVideoGeneration(params: {
     inputPayload = params.prompt;
   }
 
+  const normalizedGeminiModelKey = (params.modelKey || 'gemini-omni-1.2-flash').replace(/^google\//, '');
+
   try {
     const requestParams: Record<string, unknown> = {
-      model: params.modelKey || 'gemini-omni-1.2-flash',
+      model: normalizedGeminiModelKey,
       input: inputPayload,
       background: false,
       store: true,
@@ -906,7 +1234,7 @@ export async function routeVideoGeneration(params: {
     }
 
     throw new Error(
-      'Video model completed without returning video bytes. Ensure a billing-enabled GEMINI_API_KEY is selected in Settings > Secrets.'
+      'Video model completed without returning video bytes. Ensure a billing-enabled API key is configured in Settings > Secrets.'
     );
   } catch (err) {
     throw new Error(formatProviderError(err));
@@ -981,51 +1309,132 @@ export async function enhanceVideoPromptWithOpenRouter(params: {
     .filter(Boolean)
     .join('\n');
 
-  const instruction = [
+  const systemInstruction = [
     'You are an award-winning cinematography director specializing in AI video generation prompts.',
     'Rewrite the user idea (which may be in Bangla, Banglish, or English) into ONE rich, vivid, production-ready English video prompt (2-4 sentences, max 450 characters).',
     'Include specific subject action, camera movement, lens/framing, lighting, atmosphere, and natural audio mood.',
     'Output ONLY the final enhanced prompt text with no quotes, markdown, labels, or explanation.',
-    hints ? `\nUser studio controls:\n${hints}` : '',
-    `\nUser idea: ${params.prompt.trim()}`,
-  ].join('\n');
+  ].join(' ');
 
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      'HTTP-Referer': process.env.APP_URL || 'https://sosta-ai.ai.studio',
-      'X-Title': 'SostaAI',
-    },
-    body: JSON.stringify({
-      model: 'openrouter/free',
-      messages: [{ role: 'user', content: instruction }],
-      max_tokens: 300,
-    }),
-  });
+  const userPrompt = [
+    hints ? `User studio controls:\n${hints}` : '',
+    `User idea: ${params.prompt.trim()}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  if (!response.ok) {
-    const rawErr = await response.text().catch(() => '');
-    throw new Error(parseFriendlyProviderError(rawErr || `OpenRouter HTTP ${response.status}`, 'chat'));
+  const candidateAttempts: Array<{ modelKey: string; timeoutMs: number }> = [
+    { modelKey: 'openai/gpt-6-luna', timeoutMs: 18_000 },
+    { modelKey: 'openrouter/free', timeoutMs: 18_000 },
+    { modelKey: 'google/gemini-3.1-flash-lite-preview', timeoutMs: 18_000 },
+  ];
+
+  let lastErrorMsg = 'Could not enhance prompt right now.';
+
+  for (const candidate of candidateAttempts) {
+    try {
+      const result = await streamOpenAICompatible(
+        {
+          providerSlug: 'openrouter',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          envKeyName: 'OPENROUTER_API_KEY',
+          modelKey: candidate.modelKey,
+          systemInstruction,
+          messages: [{ role: 'user', content: userPrompt }],
+          maxOutputTokens: 1200,
+          maxRetries: 0,
+          signal: AbortSignal.timeout(candidate.timeoutMs),
+          onChunk: () => {},
+        },
+        apiKey
+      );
+      const cleaned = result.fullText
+        .trim()
+        .replace(/^["'`]+|["'`]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .slice(0, 1200);
+      if (cleaned) {
+        return { enhancedPrompt: cleaned };
+      }
+    } catch (err) {
+      lastErrorMsg =
+        err instanceof Error && err.name !== 'TimeoutError'
+          ? err.message
+          : 'The prompt enhancer timed out. Please try again.';
+    }
   }
 
-  const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const cleaned = (payload.choices?.[0]?.message?.content ?? '')
-    .trim()
-    .replace(/^["'`]+|["'`]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .slice(0, 1200);
-  if (!cleaned) {
-    throw new Error('Could not enhance prompt right now.');
-  }
-  return { enhancedPrompt: cleaned };
+  throw new Error(lastErrorMsg);
 }
 
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+
+export async function transcribeAudioViaOpenRouter(params: {
+  audioBase64: string;
+  mimeType: string;
+  prompt: string;
+}): Promise<{ transcript: string }> {
+  const apiKey = resolveProviderApiKey('OPENROUTER_API_KEY');
+  if (!apiKey) {
+    throw new Error('OPENROUTER_API_KEY is not configured on the server.');
+  }
+  const normalizedMime = params.mimeType.toLowerCase();
+  const format = normalizedMime.includes('wav')
+    ? 'wav'
+    : normalizedMime.includes('mp3') || normalizedMime.includes('mpeg')
+      ? 'mp3'
+      : normalizedMime.includes('ogg')
+        ? 'ogg'
+        : normalizedMime.includes('mp4') || normalizedMime.includes('m4a')
+          ? 'mp4'
+          : 'webm';
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+      'X-Title': 'SostaAI',
+    },
+    body: JSON.stringify({
+      model: 'google/gemini-3.8-flash',
+      max_tokens: 512,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: params.prompt },
+            {
+              type: 'input_audio',
+              input_audio: {
+                data: params.audioBase64,
+                format,
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const rawErr = await res.text().catch(() => '');
+    throw new Error(parseFriendlyProviderError(rawErr || `OpenRouter Audio error (${res.status})`, 'chat'));
+  }
+
+  const payload = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const raw = (payload.choices?.[0]?.message?.content ?? '').trim();
+  const cleaned = /^(?:\[?(?:silence|no speech|inaudible|blank_audio|background noise)\]?|\.{2,})$/i.test(
+    raw
+  )
+    ? ''
+    : raw;
+  return { transcript: cleaned };
+}
 
 export async function transcribeAudioWithGemini(params: {
   audioBase64: string;
@@ -1040,6 +1449,17 @@ export async function transcribeAudioWithGemini(params: {
 
   const transcribePrompt =
     'Automatically detect the spoken language(s) and transcribe this audio verbatim in its exact original language without translating or adding commentary. Output only the spoken transcript. If there is only silence or background noise with no speech, output an empty string.';
+
+  const hasGeminiKey = Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+  const hasOpenRouterKey = Boolean(resolveProviderApiKey('OPENROUTER_API_KEY'));
+
+  if (!hasGeminiKey && hasOpenRouterKey) {
+    return transcribeAudioViaOpenRouter({
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      prompt: transcribePrompt,
+    });
+  }
 
   const attempts: Array<{ model: string; apiVersion: 'v1beta' | 'v1' }> = [
     { model: 'gemini-3.5-transcribe', apiVersion: 'v1beta' },
@@ -1075,6 +1495,18 @@ export async function transcribeAudioWithGemini(params: {
       if (msg.includes('api key not valid') || msg.includes('api_key_invalid')) {
         break;
       }
+    }
+  }
+
+  if (hasOpenRouterKey) {
+    try {
+      return await transcribeAudioViaOpenRouter({
+        audioBase64: params.audioBase64,
+        mimeType: params.mimeType,
+        prompt: transcribePrompt,
+      });
+    } catch (orErr) {
+      lastError = orErr;
     }
   }
 
@@ -1139,5 +1571,533 @@ export async function synthesizeSpeechWithGemini(params: {
     throw new Error(formatProviderError(err));
   }
 }
+
+export interface ParsedAgentToolCall {
+  id: string;
+  name: AgentToolName;
+  arguments: Record<string, unknown>;
+}
+
+export type AgentLoopMessage =
+  | {
+      role: 'user' | 'assistant';
+      content: string;
+      attachments?: AttachmentPayload[];
+      toolCalls?: ParsedAgentToolCall[];
+    }
+  | {
+      role: 'tool';
+      toolCallId: string;
+      name: AgentToolName;
+      content: string;
+    };
+
+export interface ToolTurnParams {
+  providerSlug: ProviderSlug;
+  baseUrl: string;
+  envKeyName: string;
+  modelKey: string;
+  messages: AgentLoopMessage[];
+  systemInstruction: string;
+  tools: AgentToolDefinition[];
+  maxOutputTokens: number;
+  maxRetries: number;
+  signal: AbortSignal;
+}
+
+export interface ToolTurnResult {
+  text: string;
+  toolCalls: ParsedAgentToolCall[];
+  inputTokens: number;
+  outputTokens: number;
+  providerCostUsd?: number;
+}
+
+const VALID_AGENT_TOOL_NAMES = new Set<AgentToolName>([
+  'list_files',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'verify_preview',
+  'web_search',
+  'fetch_url',
+]);
+
+export function parseXmlToolCallsFromText(rawText: string): {
+  cleanText: string;
+  toolCalls: ParsedAgentToolCall[];
+} {
+  const toolCalls: ParsedAgentToolCall[] = [];
+  const tagRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  const cleanText = rawText
+    .replace(tagRegex, (_full, inner: string) => {
+      try {
+        const cleaned = inner.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned) as {
+          name?: string;
+          arguments?: Record<string, unknown>;
+          args?: Record<string, unknown>;
+        };
+        const toolName = String(parsed.name || '').trim() as AgentToolName;
+        if (VALID_AGENT_TOOL_NAMES.has(toolName)) {
+          toolCalls.push({
+            id: `tc-${toolCalls.length + 1}-${Date.now()}`,
+            name: toolName,
+            arguments: (parsed.arguments || parsed.args || {}) as Record<string, unknown>,
+          });
+        }
+      } catch {
+        // Ignore malformed XML tool tag
+      }
+      return '';
+    })
+    .trim();
+  return { cleanText, toolCalls };
+}
+
+function buildXmlToolFallbackPrompt(tools: AgentToolDefinition[]): string {
+  if (tools.length === 0) return '';
+  const specs = tools
+    .map((t) => `- ${t.name}: ${t.description} Params: ${JSON.stringify(t.parameters.properties)}`)
+    .join('\n');
+  return `\n\nTOOL CALLING PROTOCOL (Fallback): When you need to execute a tool, emit one or more blocks in this exact format:\n<tool_call>{"name":"tool_name","arguments":{"param":"value"}}</tool_call>\nAvailable tools:\n${specs}`;
+}
+
+function safeParseToolArgs(raw: unknown): { args: Record<string, unknown>; truncated: boolean } {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return { args: raw as Record<string, unknown>, truncated: false };
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { args: parsed as Record<string, unknown>, truncated: false };
+      }
+    } catch {
+      return { args: {}, truncated: true };
+    }
+  }
+  return { args: {}, truncated: false };
+}
+
+async function completeOpenAiWithTools(
+  params: ToolTurnParams,
+  apiKey: string
+): Promise<ToolTurnResult> {
+  const endpoint = `${params.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+  if (params.providerSlug === 'openrouter') {
+    headers['HTTP-Referer'] = process.env.APP_URL || 'http://localhost:3000';
+    headers['X-Title'] = 'SostaAI';
+  }
+
+  const formatMessages = (xmlFallbackMode: boolean) => {
+    const sysText = xmlFallbackMode
+      ? params.systemInstruction + buildXmlToolFallbackPrompt(params.tools)
+      : params.systemInstruction;
+
+    return [
+      { role: 'system', content: sysText },
+      ...params.messages.map((m) => {
+        if (m.role === 'tool') {
+          if (xmlFallbackMode) {
+            return {
+              role: 'user',
+              content: `[Tool "${m.name}" Output]\n${m.content}`,
+            };
+          }
+          return {
+            role: 'tool',
+            tool_call_id: m.toolCallId,
+            name: m.name,
+            content: m.content,
+          };
+        }
+        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0 && !xmlFallbackMode) {
+          return {
+            role: 'assistant',
+            content: m.content || '',
+            tool_calls: m.toolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments),
+              },
+            })),
+          };
+        }
+        const textAttachments = (m.attachments ?? [])
+          .filter((a) => a.kind === 'text' && a.textContent)
+          .map((a) => `[Attached file: ${a.name}]\n${a.textContent?.slice(0, 30000)}`)
+          .join('\n\n');
+        return {
+          role: m.role,
+          content: [textAttachments, m.content].filter(Boolean).join('\n\n'),
+        };
+      }),
+    ];
+  };
+
+  let maxTokens =
+    params.providerSlug === 'openrouter'
+      ? resolveEffectiveOpenRouterMaxTokens(
+          params.maxOutputTokens,
+          Math.min(3584, Math.max(1024, params.maxOutputTokens))
+        )
+      : params.maxOutputTokens;
+
+  const sendReq = async (useNativeTools: boolean, tokenCap: number) => {
+    const body: Record<string, unknown> = {
+      model: params.modelKey,
+      messages: formatMessages(!useNativeTools),
+      stream: false,
+    };
+    const usesCompletionTokensParam =
+      params.providerSlug === 'openai' && /^(o1|o3|o4|gpt-5)/i.test(params.modelKey);
+    if (usesCompletionTokensParam) {
+      body.max_completion_tokens = tokenCap;
+    } else {
+      body.max_tokens = tokenCap;
+    }
+    if (useNativeTools && params.tools.length > 0) {
+      body.tools = params.tools.map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }));
+      body.tool_choice = 'auto';
+    }
+    if (params.providerSlug === 'openrouter') {
+      body.usage = { include: true };
+    }
+    return fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: params.signal,
+    });
+  };
+
+  let useNativeTools = params.tools.length > 0;
+  let response = await sendReq(useNativeTools, maxTokens);
+
+  if (!response.ok && response.status === 400 && useNativeTools) {
+    const errText = await response.text().catch(() => '');
+    if (/tool|function|choice|schema/i.test(errText)) {
+      useNativeTools = false;
+      response = await sendReq(false, maxTokens);
+    } else {
+      const friendly = parseFriendlyProviderError(errText, 'chat');
+      throw new Error(friendly && friendly !== errText ? friendly : errText.slice(0, 240));
+    }
+  }
+
+  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
+    const errText = await response.text().catch(() => '');
+    const affordable = parseOpenRouterAffordableTokens(errText);
+    const nextCap =
+      affordable && affordable < maxTokens
+        ? affordable
+        : maxTokens > 1024
+        ? Math.max(1024, Math.floor(maxTokens / 2))
+        : null;
+    if (nextCap && nextCap < maxTokens) {
+      maxTokens = nextCap;
+      response = await sendReq(useNativeTools, maxTokens);
+    } else {
+      throw new Error(parseFriendlyProviderError(errText, 'chat'));
+    }
+  }
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    const friendly = parseFriendlyProviderError(errText, 'chat');
+    throw new Error(
+      friendly && friendly !== errText
+        ? friendly
+        : `Upstream ${params.providerSlug} error (${response.status}): ${errText.slice(0, 260)}`
+    );
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        tool_calls?: Array<{
+          id?: string;
+          function?: { name?: string; arguments?: string };
+        }>;
+      };
+    }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+  };
+
+  const msg = data.choices?.[0]?.message;
+  const rawContent = typeof msg?.content === 'string' ? msg.content : '';
+  const nativeCalls: ParsedAgentToolCall[] = (msg?.tool_calls || [])
+    .map((tc, idx) => {
+      const name = String(tc.function?.name || '').trim() as AgentToolName;
+      if (!VALID_AGENT_TOOL_NAMES.has(name)) return null;
+      const parsedArgs = safeParseToolArgs(tc.function?.arguments);
+      return {
+        id: tc.id || `tc-${idx}-${Date.now()}`,
+        name,
+        arguments: parsedArgs.truncated ? { __truncatedJson: true } : parsedArgs.args,
+      };
+    })
+    .filter((x): x is ParsedAgentToolCall => Boolean(x));
+
+  const xmlParsed = parseXmlToolCallsFromText(rawContent);
+  const toolCalls = nativeCalls.length > 0 ? nativeCalls : xmlParsed.toolCalls;
+  const text = nativeCalls.length > 0 ? rawContent : xmlParsed.cleanText;
+
+  return {
+    text,
+    toolCalls,
+    inputTokens: data.usage?.prompt_tokens ?? estimateTokenCount(rawContent),
+    outputTokens: data.usage?.completion_tokens ?? estimateTokenCount(text),
+    providerCostUsd:
+      typeof data.usage?.cost === 'number' && Number.isFinite(data.usage.cost)
+        ? data.usage.cost
+        : undefined,
+  };
+}
+
+async function completeAnthropicWithTools(
+  params: ToolTurnParams,
+  apiKey: string
+): Promise<ToolTurnResult> {
+  const endpoint = `${params.baseUrl.replace(/\/$/, '')}/messages`;
+  const formattedMessages = params.messages.map((m) => {
+    if (m.role === 'tool') {
+      return {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: m.toolCallId,
+            content: m.content,
+          },
+        ],
+      };
+    }
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const blocks: Array<Record<string, unknown>> = [];
+      if (m.content) blocks.push({ type: 'text', text: m.content });
+      for (const tc of m.toolCalls) {
+        blocks.push({
+          type: 'tool_use',
+          id: tc.id,
+          name: tc.name,
+          input: tc.arguments,
+        });
+      }
+      return { role: 'assistant', content: blocks };
+    }
+    return { role: m.role, content: m.content };
+  });
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: params.modelKey,
+      system: params.systemInstruction,
+      messages: formattedMessages,
+      max_tokens: params.maxOutputTokens,
+      ...(params.tools.length > 0
+        ? {
+            tools: params.tools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              input_schema: t.parameters,
+            })),
+          }
+        : {}),
+    }),
+    signal: params.signal,
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Anthropic API error (${resp.status}): ${errText.slice(0, 260)}`);
+  }
+
+  const data = (await resp.json()) as {
+    content?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>;
+    usage?: { input_tokens?: number; output_tokens?: number };
+  };
+
+  const textParts: string[] = [];
+  const toolCalls: ParsedAgentToolCall[] = [];
+  for (const block of data.content || []) {
+    if (block.type === 'text' && block.text) {
+      textParts.push(block.text);
+    } else if (block.type === 'tool_use' && block.name) {
+      const name = block.name as AgentToolName;
+      if (VALID_AGENT_TOOL_NAMES.has(name)) {
+        const parsedArgs = safeParseToolArgs(block.input);
+        toolCalls.push({
+          id: block.id || `tc-${toolCalls.length + 1}`,
+          name,
+          arguments: parsedArgs.args,
+        });
+      }
+    }
+  }
+
+  const joined = textParts.join('\n').trim();
+  return {
+    text: joined,
+    toolCalls,
+    inputTokens: data.usage?.input_tokens ?? 0,
+    outputTokens: data.usage?.output_tokens ?? estimateTokenCount(joined),
+  };
+}
+
+async function completeGeminiWithTools(params: ToolTurnParams): Promise<ToolTurnResult> {
+  const ai = getGeminiClient();
+  const contents = params.messages.map((m) => {
+    if (m.role === 'tool') {
+      return {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: m.name,
+              response: { output: m.content },
+            },
+          },
+        ],
+      };
+    }
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (m.content) parts.push({ text: m.content });
+      for (const tc of m.toolCalls) {
+        parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+      }
+      return { role: 'model', parts };
+    }
+    return {
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    };
+  });
+
+  const functionDeclarations = params.tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parametersJsonSchema: t.parameters,
+  }));
+
+  const candidateModels = [
+    params.modelKey,
+    ...GEMINI_TEXT_FALLBACK_ORDER.filter((m) => m !== params.modelKey),
+  ];
+
+  let lastErr: unknown;
+  for (let i = 0; i < candidateModels.length; i++) {
+    const modelToTry = candidateModels[i];
+    try {
+      const response = await ai.models.generateContent({
+        model: modelToTry,
+        contents: contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+        config: {
+          systemInstruction: params.systemInstruction,
+          ...(Number.isFinite(params.maxOutputTokens) && params.maxOutputTokens > 0
+            ? { maxOutputTokens: Math.floor(params.maxOutputTokens) }
+            : {}),
+          ...(functionDeclarations.length > 0
+            ? { tools: [{ functionDeclarations }] }
+            : {}),
+        } as Parameters<typeof ai.models.generateContent>[0]['config'],
+      });
+
+      const rawText = response.text ?? '';
+      const fnCalls = (response.functionCalls || []) as Array<{
+        name?: string;
+        args?: Record<string, unknown>;
+      }>;
+      const toolCalls: ParsedAgentToolCall[] = fnCalls
+        .map((fc, idx) => {
+          const name = String(fc.name || '').trim() as AgentToolName;
+          if (!VALID_AGENT_TOOL_NAMES.has(name)) return null;
+          const parsedArgs = safeParseToolArgs(fc.args);
+          return {
+            id: `gem-tc-${idx}-${Date.now()}`,
+            name,
+            arguments: parsedArgs.args,
+          };
+        })
+        .filter((x): x is ParsedAgentToolCall => Boolean(x));
+
+      const xmlParsed = parseXmlToolCallsFromText(rawText);
+      const finalCalls = toolCalls.length > 0 ? toolCalls : xmlParsed.toolCalls;
+      return {
+        text: toolCalls.length > 0 ? rawText : xmlParsed.cleanText,
+        toolCalls: finalCalls,
+        inputTokens: response.usageMetadata?.promptTokenCount ?? 0,
+        outputTokens: response.usageMetadata?.candidatesTokenCount ?? estimateTokenCount(rawText),
+      };
+    } catch (err) {
+      lastErr = err;
+      if (params.signal.aborted) throw err;
+      const raw = err instanceof Error ? err.message : String(err);
+      const isRetryable =
+        raw.includes('429') || raw.includes('503') || raw.includes('404');
+      if (!isRetryable || i === candidateModels.length - 1) {
+        throw new Error(formatProviderError(err));
+      }
+    }
+  }
+  throw new Error(formatProviderError(lastErr));
+}
+
+/**
+ * Runs a single tool-capable model turn for the SostaAI Agentic Loop across OpenRouter, OpenAI,
+ * Google Gemini, Anthropic, and compatible providers (with XML fallback for unsupported endpoints).
+ */
+export async function completeTurnWithTools(params: ToolTurnParams): Promise<ToolTurnResult> {
+  const isOpenRouterGeminiModel =
+    params.providerSlug === 'openrouter' &&
+    params.modelKey.trim().toLowerCase().startsWith('google/gemini');
+  const hasDirectGeminiKey = Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+  const apiKey = resolveProviderApiKey(params.envKeyName);
+
+  if (!apiKey) {
+    if (isOpenRouterGeminiModel && hasDirectGeminiKey) {
+      return completeGeminiWithTools({
+        ...params,
+        providerSlug: 'google',
+        modelKey: params.modelKey.replace(/^google\//i, ''),
+      });
+    }
+    throw new Error(
+      `${params.providerSlug.toUpperCase()} provider is not configured (${params.envKeyName} is unset).`
+    );
+  }
+
+  if (params.providerSlug === 'google') {
+    return completeGeminiWithTools(params);
+  }
+  if (params.providerSlug === 'anthropic') {
+    return completeAnthropicWithTools(params, apiKey);
+  }
+  return completeOpenAiWithTools(params, apiKey);
+}
+
 
 

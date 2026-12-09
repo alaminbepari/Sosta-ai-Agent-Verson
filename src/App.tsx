@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertCircle, CheckCircle2, RefreshCw, Wrench, X } from 'lucide-react';
@@ -33,8 +33,11 @@ import { readPersistedTheme, savePersistedTheme } from './lib/themeUtils';
 import { pageRouteVariants } from './lib/motionConfig';
 import { AuthView } from './components/AuthView';
 import { UserWorkspace } from './components/UserWorkspace';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AdminPortalGate } from './components/AdminPortalGate';
+
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 import { LegalPageView, type LegalDocType } from './components/LegalPageView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
@@ -102,7 +105,7 @@ export default function App() {
     imageStudioEnabled: true,
     videoStudioEnabled: true,
     fileUploadEnabled: true,
-    defaultNewUserModelId: 'mdl-or-free-router',
+    defaultNewUserModelId: 'mdl-or-gpt6-luna',
   });
 
   const themeRef = useRef(theme);
@@ -436,23 +439,27 @@ export default function App() {
             : 'min-h-[100dvh] w-full max-w-full overflow-x-hidden bg-white dark:bg-[#212121]'
         }
       >
-        <AnimatePresence mode="wait">
+        <AnimatePresence mode="wait" initial={false}>
           {routeKey === 'checking' && (
             <motion.div
               key="route-checking"
               variants={pageRouteVariants}
-              initial="initial"
+              initial={false}
               animate="animate"
               exit="exit"
               className="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]"
               aria-busy="true"
             >
-              <img
-                src="/pwa-192x192.png"
-                alt={branding.siteName}
-                referrerPolicy="no-referrer"
-                className="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]"
-              />
+              <div className="w-[84px] h-[84px] rounded-[20%] bg-white flex items-center justify-center shadow-[0_10px_30px_rgba(0,0,0,0.08)] ring-1 ring-black/5 dark:shadow-[0_12px_36px_rgba(0,0,0,0.4)] dark:ring-white/10 animate-pulse">
+                <img
+                  src="/sostaai-mark.png"
+                  alt={branding.siteName}
+                  width={56}
+                  height={56}
+                  referrerPolicy="no-referrer"
+                  className="w-14 h-14 rounded-[16%] object-contain"
+                />
+              </div>
             </motion.div>
           )}
 
@@ -465,15 +472,23 @@ export default function App() {
               exit="exit"
               className="min-h-screen"
             >
-              <AdminDashboard
-                user={user}
-                theme={theme}
-                onToggleTheme={toggleTheme}
-                onBackToWorkspace={() => navigatePath('/')}
-                onLogout={() => void handleLogout()}
-                onCatalogUpdated={() => void loadBranding()}
-                onPortalPathChanged={(nextPath) => navigatePath(nextPath)}
-              />
+              <Suspense
+                fallback={
+                  <div className="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121] text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+                    Loading Admin Console…
+                  </div>
+                }
+              >
+                <AdminDashboard
+                  user={user}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  onBackToWorkspace={() => navigatePath('/')}
+                  onLogout={() => void handleLogout()}
+                  onCatalogUpdated={() => void loadBranding()}
+                  onPortalPathChanged={(nextPath) => navigatePath(nextPath)}
+                />
+              </Suspense>
             </motion.div>
           )}
 

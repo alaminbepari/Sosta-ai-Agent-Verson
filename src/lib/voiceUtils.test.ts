@@ -87,6 +87,7 @@ test('parseVoiceCommand matches explicit voice control commands in English, Bang
   assert.deepEqual(parseVoiceCommand('New chat'), { type: 'new_chat' });
   assert.deepEqual(parseVoiceCommand('নতুন চ্যাট'), { type: 'new_chat' });
   assert.deepEqual(parseVoiceCommand('End voice chat.'), { type: 'close_voice' });
+  assert.deepEqual(parseVoiceCommand('Goodbye SostaAI'), { type: 'close_voice' });
   assert.deepEqual(parseVoiceCommand('voice bondho koro'), { type: 'close_voice' });
   assert.deepEqual(parseVoiceCommand('Stop'), { type: 'stop_speaking' });
   assert.deepEqual(parseVoiceCommand('থামো'), { type: 'stop_speaking' });

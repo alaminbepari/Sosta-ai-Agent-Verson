@@ -40,6 +40,47 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
+    <link rel="icon" type="image/png" sizes="1024x1024" href="/pwa-icon-1024x1024.png" />
+    <link rel="preload" as="image" href="/sostaai-mark.png" />
+    <style>
+      #zelora-boot-splash {
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background-color: #ffffff;
+        transition: opacity 0.2s ease;
+      }
+      html.dark #zelora-boot-splash {
+        background-color: #212121;
+      }
+      #zelora-boot-card {
+        width: 84px;
+        height: 84px;
+        border-radius: 20%;
+        background-color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.05);
+        animation: zelora-boot-pulse 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+      }
+      html.dark #zelora-boot-card {
+        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      }
+      #zelora-boot-card img {
+        width: 56px;
+        height: 56px;
+        display: block;
+        object-fit: contain;
+        border-radius: 16%;
+      }
+      @keyframes zelora-boot-pulse {
+        0%, 100% { transform: scale(1); opacity: 0.96; }
+        50% { transform: scale(1.035); opacity: 1; }
+      }
+    </style>
     <title>SostaAI — One Workspace. Multiple AI Models.</title>
     <meta
       name="description"
@@ -62,8 +103,10 @@
   </head>
   <body class="bg-white text-[#0D0D0D] dark:bg-[#212121] dark:text-[#ECECEC] antialiased selection:bg-[#4F6BFF]/20 selection:text-inherit">
     <div id="root">
-      <div class="min-h-screen flex items-center justify-center bg-white dark:bg-[#212121]">
-        <img src="/pwa-192x192.png" alt="SostaAI" class="w-24 h-24 rounded-[20%] shadow-[0_8px_30px_rgba(0,0,0,0.08)]" referrerpolicy="no-referrer" />
+      <div id="zelora-boot-splash" role="status" aria-label="Loading SostaAI">
+        <div id="zelora-boot-card">
+          <img src="/sostaai-mark.png" alt="SostaAI" width="56" height="56" decoding="sync" fetchpriority="high" referrerpolicy="no-referrer" />
+        </div>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -129,7 +130,7 @@ export async function ensureFirestoreUserProfile(
   );
   const email = clampString(firebaseUser.email.toLowerCase(), 254, 'user@sostaai.com');
   const photoURL = clampString(firebaseUser.photoURL, 1024, '');
-  const defaultModelId = sanitizeId(options?.defaultModelId || 'mdl-or-free-router', 'mdl').slice(0, 100);
+  const defaultModelId = sanitizeId(options?.defaultModelId || 'mdl-or-gpt6-luna', 'mdl').slice(0, 100);
   const theme: 'light' | 'dark' = options?.theme === 'dark' ? 'dark' : 'light';
 
   if (isBrowserOffline()) {
@@ -273,7 +274,11 @@ export function subscribeFirestoreProjects(
 ): Unsubscribe {
   const safeUid = sanitizeId(uid, 'usr');
   const path = `users/${safeUid}/projects`;
-  const q = query(collection(db, 'users', safeUid, 'projects'), where('userId', '==', safeUid));
+  const q = query(
+    collection(db, 'users', safeUid, 'projects'),
+    where('userId', '==', safeUid),
+    limit(100)
+  );
 
   return onSnapshot(
     q,
@@ -319,7 +324,7 @@ export async function upsertFirestoreConversation(
   const safeProjectId = conv.projectId ? sanitizeId(conv.projectId, 'proj') : '';
   const safeTitle = clampString(conv.title, 200, 'New Conversation');
   const safeMode: WorkspaceMode = VALID_MODES.has(conv.mode) ? conv.mode : 'chat';
-  const safeModelId = sanitizeId(conv.modelId || 'mdl-or-free-router', 'mdl').slice(0, 100);
+  const safeModelId = sanitizeId(conv.modelId || 'mdl-or-gpt6-luna', 'mdl').slice(0, 100);
 
   if (isBrowserOffline()) {
     scheduleRetryWhenOnline(path, async () => {
@@ -406,7 +411,8 @@ export function subscribeFirestoreConversations(
   const path = `users/${safeUid}/conversations`;
   const q = query(
     collection(db, 'users', safeUid, 'conversations'),
-    where('userId', '==', safeUid)
+    where('userId', '==', safeUid),
+    limit(150)
   );
 
   return onSnapshot(
@@ -421,7 +427,7 @@ export function subscribeFirestoreConversations(
             projectId: data.projectId ? String(data.projectId) : null,
             title: String(data.title || 'New Conversation'),
             mode: (VALID_MODES.has(data.mode) ? data.mode : 'chat') as WorkspaceMode,
-            modelId: String(data.modelId || 'mdl-or-free-router'),
+            modelId: String(data.modelId || 'mdl-or-gpt6-luna'),
             isSaved: Boolean(data.isSaved),
             isPinned: Boolean(data.isPinned),
             createdAt: timestampToIso(data.createdAt),
@@ -506,7 +512,8 @@ export function subscribeFirestoreMessages(
   const q = query(
     collection(db, 'users', safeUid, 'conversations', safeConvId, 'messages'),
     where('userId', '==', safeUid),
-    where('conversationId', '==', safeConvId)
+    where('conversationId', '==', safeConvId),
+    limit(200)
   );
 
   return onSnapshot(
@@ -730,7 +737,7 @@ export async function saveFirestoreUsageLog(
     await setDoc(ref, {
       id: safeId,
       userId: safeUid,
-      modelId: clampString(entry.modelId, 100, 'mdl-or-free-router'),
+      modelId: clampString(entry.modelId, 100, 'mdl-or-gpt6-luna'),
       mode: normalizeUsageLogMode(entry.mode),
       inputTokens: Math.max(0, Math.min(2000000, Number(entry.inputTokens) || 0)),
       outputTokens: Math.max(0, Math.min(2000000, Number(entry.outputTokens) || 0)),
@@ -750,11 +757,16 @@ export async function saveFirestoreUsageLog(
 export function subscribeAppSettings(
   onSettings: (branding: { siteName: string; tagline: string; supportEmail: string }) => void
 ): Unsubscribe {
+  let cancelled = false;
+  if (isBrowserOffline()) {
+    return () => {
+      cancelled = true;
+    };
+  }
   const ref = doc(db, 'appConfig', 'settings');
-  return onSnapshot(
-    ref,
-    (snap) => {
-      if (!snap.exists()) return;
+  void getDoc(ref)
+    .then((snap) => {
+      if (cancelled || !snap.exists()) return;
       const d = snap.data();
       if (typeof d.siteName === 'string' && d.siteName.trim()) {
         const normalizedSiteName =
@@ -765,11 +777,13 @@ export function subscribeAppSettings(
           supportEmail: typeof d.supportEmail === 'string' ? d.supportEmail : 'support@sostaai.com',
         });
       }
-    },
-    () => {
+    })
+    .catch(() => {
       // Optional cloud branding override; local API catalog remains fallback
-    }
-  );
+    });
+  return () => {
+    cancelled = true;
+  };
 }
 
 export async function saveFirestoreAppConfig(config: {

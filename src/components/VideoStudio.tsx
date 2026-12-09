@@ -98,7 +98,14 @@ export function VideoStudio({
   onOpenAuth,
 }: VideoStudioProps) {
   const videoModels = useMemo(
-    () => models.filter((m) => m.capabilities.includes('video')),
+    () =>
+      models
+        .filter((m) => m.capabilities.includes('video'))
+        .sort((a, b) => {
+          if (a.minPlanTier !== b.minPlanTier) return a.minPlanTier - b.minPlanTier;
+          if (a.creditCostBase !== b.creditCostBase) return a.creditCostBase - b.creditCostBase;
+          return a.displayName.localeCompare(b.displayName);
+        }),
     [models]
   );
   const [selectedModelId, setSelectedModelId] = useState(videoModels[0]?.id || '');
@@ -1008,7 +1015,7 @@ export function VideoStudio({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
               {activeModel
-                ? `Estimated charge: ${activeModel.creditCostBase} credits per clip (${activeModel.providerName})`
+                ? `Selected model: ${activeModel.displayName}`
                 : 'Enable a video-capable model in Admin Console to generate videos.'}
             </p>
             <button
@@ -1087,7 +1094,7 @@ export function VideoStudio({
                         {item.prompt}
                       </p>
                       <p className="mt-1.5 text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA]">
-                        {item.aspectRatio} · {item.duration} · {item.resolution} · {item.creditsUsed} cr
+                        {item.aspectRatio} · {item.duration} · {item.resolution}
                       </p>
                     </div>
 
@@ -1105,6 +1112,15 @@ export function VideoStudio({
                           )}
                           <span>{copiedId === item.id ? 'Copied' : 'Copy'}</span>
                         </button>
+                        {item.creditsUsed > 0 && (
+                          <span
+                            data-testid="video-usage-meta"
+                            title={`Credits used: ${item.creditsUsed.toLocaleString()} cr`}
+                            className="inline-flex items-center px-1.5 text-[11.5px] font-mono tabular-nums text-[#8E8E93] dark:text-[#8E8E93] select-none"
+                          >
+                            {item.creditsUsed.toLocaleString()} cr
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRemix(item)}
@@ -1145,7 +1161,7 @@ export function VideoStudio({
                         </button>
                         <a
                           href={item.videoDataUrl}
-                          download={`zelora-video-${item.id.slice(0, 8)}.mp4`}
+                          download={`sostaai-video-${item.id.slice(0, 8)}.mp4`}
                           aria-label="Download MP4 video"
                           title="Download MP4"
                           className="p-2 rounded-lg text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#F3F3F3] dark:hover:bg-[#2A2A2A] transition-colors"
@@ -1224,7 +1240,7 @@ export function VideoStudio({
                 </p>
                 <a
                   href={fullscreenItem.videoDataUrl}
-                  download={`zelora-video-${fullscreenItem.id.slice(0, 8)}.mp4`}
+                  download={`sostaai-video-${fullscreenItem.id.slice(0, 8)}.mp4`}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full bg-white text-[#0D0D0D] text-xs font-semibold hover:bg-white/90 shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />

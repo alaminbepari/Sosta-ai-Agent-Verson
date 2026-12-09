@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import type { BillingCycle, GatewayStatusInfo } from '../shared/types';
 import { getNextCycleDate, verifyBkashExecutePayload } from '../shared/billingLogic';
-import { db } from './db';
+import { calculateManualBdtAmount } from '../shared/manualPaymentLogic';
+import { db, getManualPaymentConfig } from './db';
 import { adjustCreditsAtomic } from './creditService';
 
 export function getPaymentGatewayStatuses(): GatewayStatusInfo[] {
@@ -164,7 +165,7 @@ export async function initiateGatewayCheckout(params: {
     const endpoint = isSandbox
       ? 'https://sandbox.sslcommerz.com/gwprocess/v4/api.php'
       : 'https://securepay.sslcommerz.com/gwprocess/v4/api.php';
-    const bdtAmount = Math.round(params.amountUsd * 120);
+    const bdtAmount = calculateManualBdtAmount(params.amountUsd, getManualPaymentConfig().bdtRate);
     const form = new URLSearchParams({
       store_id: process.env.SSLCOMMERZ_STORE_ID!,
       store_passwd: process.env.SSLCOMMERZ_STORE_PASSWD!,
@@ -257,7 +258,7 @@ export async function initiateGatewayCheckout(params: {
     };
   }
 
-  const bdtAmount = Math.round(params.amountUsd * 120);
+  const bdtAmount = calculateManualBdtAmount(params.amountUsd, getManualPaymentConfig().bdtRate);
   const createResp = await fetch(`${baseUrl}/tokenized/checkout/create`, {
     method: 'POST',
     headers: {
@@ -422,7 +423,10 @@ export async function executeAndVerifyBkashPayment(gatewayPaymentId: string): Pr
     return { ok: false, paymentId: paymentRow.id, error: 'bKash credentials are not configured.' };
   }
 
-  let expectedAmountBdt = Math.round(Number(paymentRow.amount_usd) * 120);
+  let expectedAmountBdt = calculateManualBdtAmount(
+    Number(paymentRow.amount_usd),
+    getManualPaymentConfig().bdtRate
+  );
   try {
     const meta = JSON.parse(paymentRow.metadata_json || '{}') as { bdtAmount?: number };
     if (typeof meta.bdtAmount === 'number' && meta.bdtAmount > 0) {

@@ -34,3 +34,19 @@ test('resolveProviderApiKey returns undefined when OpenRouter key is absent', ()
     undefined
   );
 });
+
+test('resolveProviderApiKey strips surrounding quotes and accidental Bearer prefix and prioritizes sk-or- keys', () => {
+  assert.equal(
+    resolveProviderApiKey('OPENROUTER_API_KEY', {
+      OPENROUTER_API_KEY: '  "Bearer sk-or-v1-clean-key-12345"  ',
+    }),
+    'sk-or-v1-clean-key-12345'
+  );
+  assert.equal(
+    resolveProviderApiKey('OPENROUTER_API_KEY', {
+      OPENROUTER: 'enabled-flag-string',
+      Open_Router: 'sk-or-v1-real-key-99999',
+    }),
+    'sk-or-v1-real-key-99999'
+  );
+});

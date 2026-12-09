@@ -17,9 +17,25 @@ import {
 } from '../db';
 import {
   classifyModelProviderFamily,
+  getModelAdminGroupIds,
+  getProviderFamilyMeta,
+  isAdminModelGroupId,
+  isBuiltInProviderFamilyId,
   isProviderFamilyId,
 } from '../../shared/providerFamilies';
-import { isProviderEnvConfigured, resolveProviderApiKey } from '../aiRouter';
+import {
+  fetchLiveOpenRouterCatalog,
+  searchLiveModelSuggestions,
+} from '../openrouterCatalog';
+import {
+  clearProviderRouteCache,
+  fetchModelsForProviderRoute,
+  OFFICIAL_PROVIDER_PRESETS,
+  probeProviderLiveConnection,
+  searchHubDiscoveredModels,
+  type HubProviderRow,
+} from '../providerModelHub';
+import { isProviderEnvConfigured } from '../aiRouter';
 import { adjustCreditsAtomic } from '../creditService';
 import {
   activateVerifiedSubscriptionPayment,
@@ -45,7 +61,7 @@ import {
   validateBdMobileNumber,
 } from '../../shared/manualPaymentLogic';
 
-const OWNER_ADMIN_EMAIL = 'shuvoniloy7@gmail.com';
+const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
 
 export const adminRouter = Router();
 adminRouter.use((_req, res, next) => {
@@ -79,7 +95,11 @@ adminRouter.get('/overview', (_req, res) => {
               COALESCE(SUM(input_tokens), 0) as total_input_tokens,
               COALESCE(SUM(output_tokens), 0) as total_output_tokens,
               COALESCE(SUM(credits_used), 0) as total_credits_used,
-              COALESCE(SUM(estimated_cost_usd), 0) as total_provider_cost_usd
+              COALESCE(SUM(estimated_cost_usd), 0) as total_provider_cost_usd,
+              COALESCE(SUM(CASE WHEN smart_brain_switched = 1 OR smart_brain_cache_hit = 1 THEN 1 ELSE 0 END), 0) as smart_brain_optimized_requests,
+              COALESCE(SUM(smart_brain_switched), 0) as smart_brain_switches,
+              COALESCE(SUM(smart_brain_cache_hit), 0) as smart_brain_cache_hits,
+              COALESCE(SUM(smart_brain_saved_usd), 0) as smart_brain_saved_usd
        FROM usage_logs`
     )
     .get() as {
@@ -88,7 +108,15 @@ adminRouter.get('/overview', (_req, res) => {
     total_output_tokens: number;
     total_credits_used: number;
     total_provider_cost_usd: number;
+    smart_brain_optimized_requests: number;
+    smart_brain_switches: number;
+    smart_brain_cache_hits: number;
+    smart_brain_saved_usd: number;
   };
+
+  const cacheRow = db
+    .prepare('SELECT COUNT(*) as c FROM smart_brain_cache')
+    .get() as { c: number } | undefined;
 
   const revenueStats = db
     .prepare(
@@ -149,6 +177,13 @@ adminRouter.get('/overview', (_req, res) => {
       totalRevenueUsd: Number(revenueStats.total_revenue_usd.toFixed(2)),
       totalRefundedUsd: Number(revenueStats.total_refunded_usd.toFixed(2)),
       netProfitEstimateUsd: netProfitEstimate,
+    },
+    smartBrainStats: {
+      optimizedRequests: usageStats.smart_brain_optimized_requests,
+      modelSwitches: usageStats.smart_brain_switches,
+      cacheHits: usageStats.smart_brain_cache_hits,
+      totalSavedUsd: Number(usageStats.smart_brain_saved_usd.toFixed(4)),
+      cachedEntries: cacheRow?.c ?? 0,
     },
     dailyUsage,
     modelBreakdown,
@@ -416,9 +451,10 @@ adminRouter.get('/users/:id/usage', (req, res) => {
 
 // 3. AI Providers (Environment-based server credentials only — no UI secret inputs)
 adminRouter.get('/providers', (_req, res) => {
-  const rows = db.prepare('SELECT * FROM ai_providers ORDER BY name ASC').all() as Array<
-    Record<string, unknown>
-  >;
+  const rows = db
+    .prepare('SELECT * FROM ai_providers ORDER BY is_active DESC, name ASC')
+    .all() as Array<Record<string, unknown>>;
+  const existingSlugs = new Set(rows.map((p) => String(p.slug).toLowerCase()));
   res.json({
     providers: rows.map((p) => ({
       id: String(p.id),
@@ -433,6 +469,154 @@ adminRouter.get('/providers', (_req, res) => {
       rateLimitRpm: Number(p.rate_limit_rpm),
       updatedAt: String(p.updated_at),
     })),
+    presets: OFFICIAL_PROVIDER_PRESETS.map((preset) => ({
+      ...preset,
+      isRegistered: existingSlugs.has(preset.slug.toLowerCase()),
+      isConfigured: isProviderEnvConfigured(preset.envKeyName),
+    })),
+  });
+});
+
+const createProviderSchema = z.union([
+  z.object({
+    presetSlug: z.string().min(2).max(48),
+    runLiveTest: z.boolean().optional(),
+  }),
+  z.object({
+    name: z.string().min(2).max(80),
+    slug: z
+      .string()
+      .min(2)
+      .max(40)
+      .regex(/^[a-z0-9][a-z0-9_-]*$/, 'Slug must be lowercase letters, numbers, or hyphens.'),
+    baseUrl: z.string().url(),
+    envKeyName: z
+      .string()
+      .min(3)
+      .max(64)
+      .regex(/^[A-Z][A-Z0-9_]*$/, 'Env secret name must be UPPER_SNAKE_CASE (e.g. MY_AI_API_KEY).'),
+    timeoutMs: z.number().int().min(5000).max(180000).optional(),
+    maxRetries: z.number().int().min(0).max(5).optional(),
+    rateLimitRpm: z.number().int().min(1).max(10000).optional(),
+    runLiveTest: z.boolean().optional(),
+  }),
+]);
+
+adminRouter.post('/providers', async (req, res) => {
+  const parsed = createProviderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid provider details.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  let providerId = '';
+  let slug = '';
+  let name = '';
+  let baseUrl = '';
+  let envKeyName = '';
+  let timeoutMs = 60000;
+  let maxRetries = 2;
+  let rateLimitRpm = 60;
+  let runLiveTest = true;
+
+  if ('presetSlug' in parsed.data) {
+    const presetSlug = parsed.data.presetSlug.trim().toLowerCase();
+    const preset = OFFICIAL_PROVIDER_PRESETS.find((p) => p.slug === presetSlug);
+    if (!preset) {
+      res.status(404).json({ error: `Unknown official provider preset "${presetSlug}".` });
+      return;
+    }
+    providerId = preset.id;
+    slug = preset.slug;
+    name = preset.name;
+    baseUrl = preset.baseUrl;
+    envKeyName = preset.envKeyName;
+    timeoutMs = preset.defaultTimeoutMs;
+    rateLimitRpm = preset.defaultRateLimitRpm;
+    runLiveTest = parsed.data.runLiveTest ?? true;
+  } else {
+    const urlCheck = isAllowedProviderBaseUrl(parsed.data.baseUrl);
+    if (!urlCheck.valid) {
+      res.status(400).json({ error: urlCheck.error || 'Invalid provider HTTPS Base URL.' });
+      return;
+    }
+    slug = parsed.data.slug.trim().toLowerCase();
+    providerId = `prov-${slug}`;
+    name = parsed.data.name.trim();
+    baseUrl = parsed.data.baseUrl.trim().replace(/\/$/, '');
+    envKeyName = parsed.data.envKeyName.trim().toUpperCase();
+    timeoutMs = parsed.data.timeoutMs ?? 60000;
+    maxRetries = parsed.data.maxRetries ?? 2;
+    rateLimitRpm = parsed.data.rateLimitRpm ?? 60;
+    runLiveTest = parsed.data.runLiveTest ?? true;
+  }
+
+  const existing = db
+    .prepare('SELECT id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at FROM ai_providers WHERE LOWER(slug) = LOWER(?) LIMIT 1')
+    .get(slug) as Record<string, unknown> | undefined;
+
+  let created = false;
+  if (existing) {
+    providerId = String(existing.id);
+    db.prepare('UPDATE ai_providers SET is_active = 1, updated_at = ? WHERE id = ?').run(
+      nowIso,
+      providerId
+    );
+  } else {
+    created = true;
+    db.prepare(`
+      INSERT INTO ai_providers (
+        id, slug, name, base_url, env_key_name, is_active, timeout_ms, max_retries, rate_limit_rpm, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+    `).run(providerId, slug, name, baseUrl, envKeyName, timeoutMs, maxRetries, rateLimitRpm, nowIso);
+  }
+
+  clearProviderRouteCache(providerId);
+
+  const freshRow = db
+    .prepare('SELECT * FROM ai_providers WHERE id = ?')
+    .get(providerId) as Record<string, unknown>;
+
+  const providerRecord = {
+    id: String(freshRow.id),
+    slug: String(freshRow.slug),
+    name: String(freshRow.name),
+    baseUrl: String(freshRow.base_url),
+    envKeyName: String(freshRow.env_key_name),
+    isConfigured: isProviderEnvConfigured(String(freshRow.env_key_name)),
+    isActive: Boolean(freshRow.is_active),
+    timeoutMs: Number(freshRow.timeout_ms),
+    maxRetries: Number(freshRow.max_retries),
+    rateLimitRpm: Number(freshRow.rate_limit_rpm),
+    updatedAt: String(freshRow.updated_at),
+  };
+
+  let testResult: { ok: boolean; latencyMs: number; message: string; status?: number } | null = null;
+  if (runLiveTest) {
+    testResult = await probeProviderLiveConnection({
+      id: providerRecord.id,
+      slug: providerRecord.slug,
+      name: providerRecord.name,
+      baseUrl: providerRecord.baseUrl,
+      envKeyName: providerRecord.envKeyName,
+      isActive: providerRecord.isActive,
+    });
+  }
+
+  logAdminActivity({
+    adminUserId: req.authUser!.id,
+    action: created ? 'create_provider' : 'connect_provider',
+    targetType: 'ai_provider',
+    targetId: providerRecord.id,
+    details: { slug: providerRecord.slug, name: providerRecord.name, isConfigured: providerRecord.isConfigured },
+  });
+
+  res.status(created ? 201 : 200).json({
+    ok: true,
+    created,
+    provider: providerRecord,
+    testResult,
   });
 });
 
@@ -509,98 +693,175 @@ adminRouter.patch('/providers/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// Safe allowlisted health check endpoints per provider slug (prevents SSRF)
-const PROVIDER_HEALTH_PROBES: Record<
-  string,
-  (apiKey: string) => { url: string; headers: Record<string, string> }
-> = {
-  google: (key) => ({
-    url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-    headers: { 'x-goog-api-key': key },
-  }),
-  openai: (key) => ({
-    url: 'https://api.openai.com/v1/models',
-    headers: { Authorization: `Bearer ${key}` },
-  }),
-  openrouter: (key) => ({
-    url: 'https://openrouter.ai/api/v1/auth/key',
-    headers: { Authorization: `Bearer ${key}` },
-  }),
-  anthropic: (key) => ({
-    url: 'https://api.anthropic.com/v1/models',
-    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-  }),
-  deepseek: (key) => ({
-    url: 'https://api.deepseek.com/models',
-    headers: { Authorization: `Bearer ${key}` },
-  }),
-};
-
 adminRouter.post('/providers/:id/test', async (req, res) => {
   const provider = db
-    .prepare('SELECT id, slug, name, env_key_name FROM ai_providers WHERE id = ?')
+    .prepare('SELECT id, slug, name, base_url, env_key_name, is_active FROM ai_providers WHERE id = ?')
     .get(req.params.id) as
-    | { id: string; slug: string; name: string; env_key_name: string }
+    | { id: string; slug: string; name: string; base_url: string; env_key_name: string; is_active: number }
     | undefined;
   if (!provider) {
     res.status(404).json({ error: 'Provider not found.' });
     return;
   }
 
-  const apiKey = resolveProviderApiKey(provider.env_key_name);
-  if (!apiKey) {
-    res.json({
-      ok: false,
-      latencyMs: 0,
-      message: `${provider.env_key_name} is not set in server environment secrets.`,
-    });
-    return;
+  const probe = await probeProviderLiveConnection({
+    id: provider.id,
+    slug: provider.slug,
+    name: provider.name,
+    baseUrl: provider.base_url,
+    envKeyName: provider.env_key_name,
+    isActive: Boolean(provider.is_active),
+  });
+  res.json(probe);
+});
+
+// 3b. Unified Multi-Route Model Hub (loads live models across OpenRouter, Google Gemini, OpenAI, Anthropic & custom routes)
+adminRouter.get('/model-hub', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const routeId = typeof req.query.routeId === 'string' ? req.query.routeId.trim() : 'all';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 80;
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 80;
+  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+  const providerRows = db
+    .prepare('SELECT * FROM ai_providers ORDER BY CASE slug WHEN \'openrouter\' THEN 0 WHEN \'google\' THEN 1 WHEN \'openai\' THEN 2 WHEN \'anthropic\' THEN 3 ELSE 10 END, name ASC')
+    .all() as Array<Record<string, unknown>>;
+
+  const providers: HubProviderRow[] = providerRows.map((p) => ({
+    id: String(p.id),
+    slug: String(p.slug),
+    name: String(p.name),
+    baseUrl: String(p.base_url),
+    envKeyName: String(p.env_key_name),
+    isActive: Boolean(p.is_active),
+  }));
+
+  const registeredRows = db
+    .prepare(
+      `SELECT m.id, m.provider_id, m.model_key, m.display_name, m.capabilities_json, m.is_active, m.assigned_family_id, p.slug as provider_slug
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const registeredByRouteAndKey = new Map<
+    string,
+    { id: string; isActive: boolean; assignedFamilyId: string | null }
+  >();
+  const addedCountByProvider = new Map<string, number>();
+  const liveCountByProvider = new Map<string, number>();
+  const familyOptionsMap = new Map<string, { id: string; label: string }>();
+
+  for (const builtIn of ['chatgpt', 'gemini', 'claude', 'grok', 'deepseek', 'meta-llama', 'qwen', 'mistralai', 'perplexity']) {
+    const meta = getProviderFamilyMeta(builtIn);
+    familyOptionsMap.set(meta.id, { id: meta.id, label: meta.label });
   }
 
-  const probeBuilder = PROVIDER_HEALTH_PROBES[provider.slug];
-  if (!probeBuilder) {
-    res.json({ ok: false, latencyMs: 0, message: 'Health probe not available for this provider.' });
-    return;
+  for (const r of registeredRows) {
+    const pid = String(r.provider_id);
+    const mk = String(r.model_key || '').trim().toLowerCase();
+    const active = Boolean(r.is_active);
+    const assigned = r.assigned_family_id ? String(r.assigned_family_id) : null;
+    registeredByRouteAndKey.set(`${pid}::${mk}`, {
+      id: String(r.id),
+      isActive: active,
+      assignedFamilyId: assigned,
+    });
+    addedCountByProvider.set(pid, (addedCountByProvider.get(pid) || 0) + 1);
+    if (active) {
+      liveCountByProvider.set(pid, (liveCountByProvider.get(pid) || 0) + 1);
+    }
+    const fam = classifyModelProviderFamily({
+      id: String(r.id),
+      modelKey: String(r.model_key),
+      displayName: String(r.display_name),
+      providerSlug: String(r.provider_slug),
+      assignedFamilyId: assigned,
+      capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+    });
+    if (fam) {
+      const meta = getProviderFamilyMeta(fam);
+      familyOptionsMap.set(meta.id, { id: meta.id, label: meta.label });
+    }
   }
 
-  const startedAt = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const probe = probeBuilder(apiKey);
-    const response = await fetch(probe.url, {
-      method: 'GET',
-      headers: probe.headers,
-      signal: controller.signal,
-    });
-    const latencyMs = Date.now() - startedAt;
-    if (response.ok) {
-      res.json({
-        ok: true,
-        latencyMs,
-        status: response.status,
-        message: `${provider.name} connected successfully (${latencyMs} ms).`,
-      });
-    } else {
-      res.json({
-        ok: false,
-        latencyMs,
-        status: response.status,
-        message: `${provider.name} rejected the key or returned HTTP ${response.status}.`,
+  const targetProviders =
+    routeId === 'all' || !routeId
+      ? providers
+      : providers.filter((p) => p.id === routeId || p.slug === routeId);
+
+  const fetchedAll = await Promise.all(
+    providers.map(async (prov) => {
+      const shouldFetchFull =
+        targetProviders.some((t) => t.id === prov.id) || routeId === 'all';
+      if (!shouldFetchFull) {
+        const quick = await fetchModelsForProviderRoute(prov, false);
+        return { prov, ...quick };
+      }
+      const resData = await fetchModelsForProviderRoute(prov, refresh);
+      return { prov, ...resData };
+    })
+  );
+
+  const routesSummary = fetchedAll.map(({ prov, models: routeModels, source, errorNote }) => ({
+    id: prov.id,
+    slug: prov.slug,
+    name: prov.name,
+    baseUrl: prov.baseUrl,
+    envKeyName: prov.envKeyName,
+    isConfigured: isProviderEnvConfigured(prov.envKeyName),
+    isActive: prov.isActive,
+    source,
+    errorNote: errorNote || null,
+    totalDiscoveredCount: routeModels.length,
+    addedModelsCount: addedCountByProvider.get(prov.id) || 0,
+    liveModelsCount: liveCountByProvider.get(prov.id) || 0,
+  }));
+
+  const targetIds = new Set(targetProviders.map((p) => p.id));
+  const combinedDiscovered = fetchedAll
+    .filter(({ prov }) => targetIds.has(prov.id))
+    .flatMap(({ models: routeModels }) => routeModels);
+
+  for (const item of combinedDiscovered) {
+    if (!familyOptionsMap.has(item.vendorFamilyId)) {
+      familyOptionsMap.set(item.vendorFamilyId, {
+        id: item.vendorFamilyId,
+        label: item.vendorFamilyLabel,
       });
     }
-  } catch (err) {
-    res.json({
-      ok: false,
-      latencyMs: Date.now() - startedAt,
-      message:
-        err instanceof Error && err.name === 'AbortError'
-          ? `${provider.name} timed out after 10s.`
-          : `${provider.name} connection check failed.`,
-    });
-  } finally {
-    clearTimeout(timer);
   }
+
+  const matched = searchHubDiscoveredModels(combinedDiscovered, q, limit).map((item) => {
+    const reg = registeredByRouteAndKey.get(`${item.providerId}::${item.modelKey.toLowerCase()}`);
+    const routeMeta = routesSummary.find((r) => r.id === item.providerId);
+    return {
+      ...item,
+      providerConfigured: routeMeta?.isConfigured ?? false,
+      providerActive: routeMeta?.isActive ?? false,
+      alreadyAdded: Boolean(reg),
+      registeredModelId: reg?.id ?? null,
+      registeredIsActive: reg?.isActive ?? false,
+      registeredAssignedFamilyId: reg?.assignedFamilyId ?? null,
+    };
+  });
+
+  const registeredSlugs = new Set(providers.map((p) => p.slug.toLowerCase()));
+  const presets = OFFICIAL_PROVIDER_PRESETS.map((preset) => ({
+    ...preset,
+    isRegistered: registeredSlugs.has(preset.slug.toLowerCase()),
+    isConfigured: isProviderEnvConfigured(preset.envKeyName),
+  }));
+
+  res.json({
+    routes: routesSummary,
+    presets,
+    models: matched,
+    totalMatchingInScope: combinedDiscovered.length,
+    availableFamilies: Array.from(familyOptionsMap.values()),
+    providerFamilyVisibility: getProviderFamilyVisibility(),
+  });
 });
 
 // 4. AI Models CRUD
@@ -635,6 +896,7 @@ adminRouter.get('/models', (_req, res) => {
       maxOutputTokens: Number(r.max_output_tokens),
       minPlanTier: Number(r.min_plan_tier),
       isActive: Boolean(r.is_active),
+      assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
     })),
     providerFamilyVisibility: getProviderFamilyVisibility(),
   });
@@ -678,7 +940,7 @@ const bulkFamilyModelsToggleSchema = z.object({
 
 adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
   const familyId = String(req.params.familyId || '').trim().toLowerCase();
-  if (!isProviderFamilyId(familyId) && familyId !== 'media') {
+  if (!isAdminModelGroupId(familyId)) {
     res.status(400).json({ error: 'Invalid provider group.' });
     return;
   }
@@ -691,7 +953,7 @@ adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
 
   const rows = db
     .prepare(
-      `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, p.slug as provider_slug
+      `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, m.assigned_family_id, p.slug as provider_slug
        FROM ai_models m
        JOIN ai_providers p ON p.id = m.provider_id`
     )
@@ -699,14 +961,15 @@ adminRouter.post('/provider-families/:familyId/models-toggle', (req, res) => {
 
   const targetIds: string[] = [];
   for (const r of rows) {
-    const family = classifyModelProviderFamily({
+    const groups = getModelAdminGroupIds({
       id: String(r.id),
       modelKey: String(r.model_key),
       displayName: String(r.display_name),
       providerSlug: String(r.provider_slug),
+      assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
       capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
     });
-    if ((familyId === 'media' && family === null) || family === familyId) {
+    if (groups.includes(familyId)) {
       targetIds.push(String(r.id));
     }
   }
@@ -747,6 +1010,58 @@ const modelPayloadSchema = z.object({
   maxOutputTokens: z.number().int().min(256).max(128_000),
   minPlanTier: z.number().int().min(0).max(10),
   isActive: z.boolean().default(true),
+  assignedFamilyId: z.string().max(50).nullable().optional(),
+});
+
+adminRouter.get('/models/live-catalog', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 24;
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(60, Math.floor(limitRaw))) : 24;
+  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+  const { models: liveCatalog, source, totalLiveCount } = await fetchLiveOpenRouterCatalog(refresh);
+
+  const existingRows = db
+    .prepare(
+      `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, m.assigned_family_id, p.slug as provider_slug
+       FROM ai_models m
+       JOIN ai_providers p ON p.id = m.provider_id`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const existingModelKeys = new Set<string>();
+  const existingFamilies = new Set<string>(['chatgpt', 'gemini', 'claude', 'grok']);
+  for (const r of existingRows) {
+    const mk = String(r.model_key || '').trim().toLowerCase();
+    if (mk) existingModelKeys.add(mk);
+    const fam = classifyModelProviderFamily({
+      id: String(r.id),
+      modelKey: String(r.model_key),
+      displayName: String(r.display_name),
+      providerSlug: String(r.provider_slug),
+      assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
+      capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+    });
+    if (fam) existingFamilies.add(fam);
+  }
+
+  const openrouterProv = db
+    .prepare("SELECT id FROM ai_providers WHERE slug = 'openrouter' LIMIT 1")
+    .get() as { id: string } | undefined;
+
+  const matched = searchLiveModelSuggestions(liveCatalog, q, limit).map((item) => ({
+    ...item,
+    providerId: openrouterProv?.id || 'prov-openrouter',
+    alreadyAdded: existingModelKeys.has(item.modelKey.toLowerCase()),
+    providerFamilyExists: existingFamilies.has(item.vendorFamilyId),
+  }));
+
+  res.json({
+    models: matched,
+    source,
+    totalLiveCount,
+    openrouterProviderId: openrouterProv?.id || 'prov-openrouter',
+  });
 });
 
 adminRouter.post('/models', (req, res) => {
@@ -759,19 +1074,91 @@ adminRouter.post('/models', (req, res) => {
   const nowIso = new Date().toISOString();
   const id = 'mdl-' + crypto.randomUUID().slice(0, 12);
   const d = parsed.data;
+  const trimmedKey = d.modelKey.trim();
+  const trimmedName = d.displayName.trim();
+
+  let providerRow = db
+    .prepare('SELECT id, slug, name, is_active FROM ai_providers WHERE id = ?')
+    .get(d.providerId) as { id: string; slug: string; name: string; is_active: number } | undefined;
+
+  if (!providerRow) {
+    providerRow = db
+      .prepare("SELECT id, slug, name, is_active FROM ai_providers WHERE slug = 'openrouter' LIMIT 1")
+      .get() as { id: string; slug: string; name: string; is_active: number } | undefined;
+  }
+
+  if (!providerRow) {
+    res.status(400).json({ error: 'Selected AI provider not found.' });
+    return;
+  }
+
+  const duplicate = db
+    .prepare(
+      'SELECT id, display_name FROM ai_models WHERE provider_id = ? AND LOWER(model_key) = LOWER(?)'
+    )
+    .get(providerRow.id, trimmedKey) as { id: string; display_name: string } | undefined;
+  if (duplicate) {
+    res.status(409).json({
+      error: `Model "${trimmedKey}" is already registered as "${duplicate.display_name}".`,
+    });
+    return;
+  }
+
+  if (!providerRow.is_active) {
+    db.prepare('UPDATE ai_providers SET is_active = 1, updated_at = ? WHERE id = ?').run(
+      nowIso,
+      providerRow.id
+    );
+  }
+
+  const cleanAssignedFamily =
+    d.assignedFamilyId && isProviderFamilyId(d.assignedFamilyId.trim().toLowerCase())
+      ? d.assignedFamilyId.trim().toLowerCase()
+      : null;
+
+  const detectedFamilyId = classifyModelProviderFamily({
+    id,
+    modelKey: trimmedKey,
+    displayName: trimmedName,
+    capabilities: d.capabilities,
+    providerSlug: providerRow.slug,
+    assignedFamilyId: cleanAssignedFamily,
+  });
+
+  let familyExistedBefore = true;
+  if (detectedFamilyId && !isBuiltInProviderFamilyId(detectedFamilyId)) {
+    const existingRows = db
+      .prepare(
+        `SELECT m.id, m.model_key, m.display_name, m.capabilities_json, m.assigned_family_id, p.slug as provider_slug
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id`
+      )
+      .all() as Array<Record<string, unknown>>;
+    familyExistedBefore = existingRows.some(
+      (r) =>
+        classifyModelProviderFamily({
+          id: String(r.id),
+          modelKey: String(r.model_key),
+          displayName: String(r.display_name),
+          providerSlug: String(r.provider_slug),
+          assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
+          capabilities: JSON.parse(String(r.capabilities_json || '["chat"]')),
+        }) === detectedFamilyId
+    );
+  }
 
   db.prepare(`
     INSERT INTO ai_models (
       id, provider_id, model_key, display_name, description, capabilities_json,
       credit_cost_base, credit_cost_per_1k_tokens, provider_input_cost_per_1m,
       provider_output_cost_per_1m, max_input_tokens, max_output_tokens,
-      min_plan_tier, is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      min_plan_tier, is_active, assigned_family_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
-    d.providerId,
-    d.modelKey.trim(),
-    d.displayName.trim(),
+    providerRow.id,
+    trimmedKey,
+    trimmedName,
     d.description.trim(),
     JSON.stringify(d.capabilities),
     d.creditCostBase,
@@ -782,19 +1169,41 @@ adminRouter.post('/models', (req, res) => {
     d.maxOutputTokens,
     d.minPlanTier,
     d.isActive ? 1 : 0,
+    cleanAssignedFamily,
     nowIso,
     nowIso
   );
+
+  let updatedVisibility = getProviderFamilyVisibility();
+  let autoAddedProviderFamily: { id: string; label: string; isNew: boolean } | null = null;
+  if (detectedFamilyId && isProviderFamilyId(detectedFamilyId)) {
+    updatedVisibility = saveProviderFamilyVisibility({ [detectedFamilyId]: true });
+    const meta = getProviderFamilyMeta(detectedFamilyId);
+    autoAddedProviderFamily = {
+      id: meta.id,
+      label: meta.label,
+      isNew: !familyExistedBefore,
+    };
+  }
 
   logAdminActivity({
     adminUserId: req.authUser!.id,
     action: 'create_model',
     targetType: 'ai_model',
     targetId: id,
-    details: { displayName: d.displayName, modelKey: d.modelKey },
+    details: {
+      displayName: trimmedName,
+      modelKey: trimmedKey,
+      providerId: providerRow.id,
+      autoAddedProviderFamily,
+    },
   });
 
-  res.status(201).json({ id });
+  res.status(201).json({
+    id,
+    autoAddedProviderFamily,
+    providerFamilyVisibility: updatedVisibility,
+  });
 });
 
 adminRouter.patch('/models/:id', (req, res) => {
@@ -828,6 +1237,7 @@ adminRouter.patch('/models/:id', (req, res) => {
     ['maxOutputTokens', 'max_output_tokens', (v) => v],
     ['minPlanTier', 'min_plan_tier', (v) => v],
     ['isActive', 'is_active', (v) => (v ? 1 : 0)],
+    ['assignedFamilyId', 'assigned_family_id', (v) => (v ? String(v).trim().toLowerCase() : null)],
   ];
 
   for (const [key, col, transform] of fieldMap) {
@@ -1485,7 +1895,7 @@ adminRouter.get('/settings', (req, res) => {
       tagline: raw.tagline || 'One Workspace. Multiple AI Models.',
       supportEmail: raw.supportEmail || 'support@sostaai.com',
       allowRegistration: raw.allowRegistration !== 'false',
-      defaultFreeCredits: Number(raw.defaultFreeCredits || 250000),
+      defaultFreeCredits: Number(raw.defaultFreeCredits || 100000),
       ...runtime,
       adminGoogleOnly: raw.adminGoogleOnly === 'true',
       adminPortalPath: getActiveAdminPortalPath(),
@@ -1536,6 +1946,8 @@ const settingsSchema = z.object({
   videoStudioEnabled: z.boolean().optional(),
   fileUploadEnabled: z.boolean().optional(),
   defaultNewUserModelId: z.string().min(1).max(120).optional(),
+  openrouterProfitMarginPercent: z.number().min(0).max(85).optional(),
+  smartBrainMode: z.enum(['same_family', 'cross_provider', 'off']).optional(),
   globalSystemPrompt: z.string().max(2000).optional(),
   adminGoogleOnly: z.boolean().optional(),
   adminPortalPath: z.string().min(4).max(48).optional(),
@@ -1599,6 +2011,16 @@ adminRouter.patch('/settings', (req, res) => {
     }
     if (d.defaultNewUserModelId !== undefined) {
       upsert.run('defaultNewUserModelId', d.defaultNewUserModelId.trim(), nowIso);
+    }
+    if (typeof d.openrouterProfitMarginPercent === 'number') {
+      upsert.run(
+        'openrouterProfitMarginPercent',
+        String(Math.max(0, Math.min(85, Math.round(d.openrouterProfitMarginPercent * 10) / 10))),
+        nowIso
+      );
+    }
+    if (d.smartBrainMode !== undefined) {
+      upsert.run('smartBrainMode', d.smartBrainMode, nowIso);
     }
     if (d.globalSystemPrompt !== undefined) {
       upsert.run('globalSystemPrompt', d.globalSystemPrompt.trim(), nowIso);

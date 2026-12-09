@@ -26,6 +26,11 @@ import type {
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
+import type {
+  AgentStageEvent,
+  AgentStepEvent,
+  CodingAgentMode,
+} from '../../shared/agentPipeline';
 import {
   formatProxyRecoveryError,
   shouldRetryRedirectedMutation,
@@ -348,8 +353,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
-    requestJson<{ ok: boolean }>('/api/auth/change-password', {
+  changePassword: (payload: { currentPassword?: string; newPassword: string }) =>
+    requestJson<{ ok: boolean; user?: UserProfile }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -642,6 +647,13 @@ export const api = {
         totalRefundedUsd: number;
         netProfitEstimateUsd: number;
       };
+      smartBrainStats?: {
+        optimizedRequests: number;
+        modelSwitches: number;
+        cacheHits: number;
+        totalSavedUsd: number;
+        cachedEntries: number;
+      };
       dailyUsage: Array<{
         day: string;
         requests: number;
@@ -718,7 +730,45 @@ export const api = {
       method: 'DELETE',
     }),
 
-  adminProviders: () => requestJson<{ providers: AIProviderRecord[] }>('/api/admin/providers'),
+  adminProviders: () =>
+    requestJson<{
+      providers: AIProviderRecord[];
+      presets?: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        shortDescription: string;
+        baseUrl: string;
+        envKeyName: string;
+        defaultFamilyId: string;
+        isRegistered: boolean;
+        isConfigured: boolean;
+      }>;
+    }>('/api/admin/providers'),
+
+  adminCreateProvider: (
+    payload:
+      | { presetSlug: string; runLiveTest?: boolean }
+      | {
+          name: string;
+          slug: string;
+          baseUrl: string;
+          envKeyName: string;
+          timeoutMs?: number;
+          maxRetries?: number;
+          rateLimitRpm?: number;
+          runLiveTest?: boolean;
+        }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      provider: AIProviderRecord;
+      testResult: { ok: boolean; latencyMs: number; message: string; status?: number } | null;
+    }>('/api/admin/providers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   adminUpdateProvider: (
     id: string,
@@ -737,28 +787,119 @@ export const api = {
       }
     ),
 
+  adminModelHub: (params?: { routeId?: string; q?: string; limit?: number; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.routeId) qs.set('routeId', params.routeId);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{
+      routes: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        baseUrl: string;
+        envKeyName: string;
+        isConfigured: boolean;
+        isActive: boolean;
+        source: 'live' | 'cache' | 'catalog';
+        errorNote: string | null;
+        totalDiscoveredCount: number;
+        addedModelsCount: number;
+        liveModelsCount: number;
+      }>;
+      presets: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        shortDescription: string;
+        baseUrl: string;
+        envKeyName: string;
+        defaultFamilyId: string;
+        isRegistered: boolean;
+        isConfigured: boolean;
+      }>;
+      models: Array<{
+        modelKey: string;
+        displayName: string;
+        description: string;
+        providerId: string;
+        providerSlug: string;
+        providerName: string;
+        providerConfigured: boolean;
+        providerActive: boolean;
+        vendorFamilyId: string;
+        vendorFamilyLabel: string;
+        capabilities: AIModelRecord['capabilities'];
+        providerInputCostPer1m: number;
+        providerOutputCostPer1m: number;
+        creditCostBase: number;
+        creditCostPer1kTokens: number;
+        maxInputTokens: number;
+        maxOutputTokens: number;
+        minPlanTier: number;
+        createdTimestamp: number;
+        source: 'live' | 'cache' | 'catalog';
+        alreadyAdded: boolean;
+        registeredModelId: string | null;
+        registeredIsActive: boolean;
+        registeredAssignedFamilyId: string | null;
+      }>;
+      totalMatchingInScope: number;
+      availableFamilies: Array<{ id: string; label: string }>;
+      providerFamilyVisibility: Record<string, boolean>;
+    }>(`/api/admin/model-hub${suffix}`);
+  },
+
   adminModels: () =>
     requestJson<{
       models: AIModelRecord[];
-      providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+      providerFamilyVisibility?: Record<string, boolean>;
     }>('/api/admin/models'),
 
-  adminUpdateProviderFamilyVisibility: (
-    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude',
-    enabled: boolean
-  ) =>
+  adminLiveModelCatalog: (params?: { q?: string; limit?: number; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{
+      models: Array<{
+        modelKey: string;
+        displayName: string;
+        description: string;
+        vendorFamilyId: string;
+        vendorFamilyLabel: string;
+        capabilities: AIModelRecord['capabilities'];
+        providerInputCostPer1m: number;
+        providerOutputCostPer1m: number;
+        creditCostBase: number;
+        creditCostPer1kTokens: number;
+        maxInputTokens: number;
+        maxOutputTokens: number;
+        minPlanTier: number;
+        isFreeOnOpenRouter: boolean;
+        providerId: string;
+        alreadyAdded: boolean;
+        providerFamilyExists: boolean;
+      }>;
+      source: 'live' | 'cache' | 'fallback';
+      totalLiveCount: number;
+      openrouterProviderId: string;
+    }>(`/api/admin/models/live-catalog${suffix}`);
+  },
+
+  adminUpdateProviderFamilyVisibility: (familyId: string, enabled: boolean) =>
     requestJson<{
       ok: boolean;
-      providerFamilyVisibility: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+      providerFamilyVisibility: Record<string, boolean>;
     }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
 
-  adminBulkToggleFamilyModels: (
-    familyId: 'free' | 'chatgpt' | 'gemini' | 'claude' | 'media',
-    isActive: boolean
-  ) =>
+  adminBulkToggleFamilyModels: (familyId: string, isActive: boolean) =>
     requestJson<{ ok: boolean; affectedCount: number }>(
       `/api/admin/provider-families/${encodeURIComponent(familyId)}/models-toggle`,
       {
@@ -767,8 +908,22 @@ export const api = {
       }
     ),
 
-  adminCreateModel: (payload: Omit<AIModelRecord, 'id' | 'providerSlug' | 'providerName' | 'providerConfigured' | 'providerActive' | 'accessibleOnCurrentPlan'>) =>
-    requestJson<{ id: string }>('/api/admin/models', {
+  adminCreateModel: (
+    payload: Omit<
+      AIModelRecord,
+      | 'id'
+      | 'providerSlug'
+      | 'providerName'
+      | 'providerConfigured'
+      | 'providerActive'
+      | 'accessibleOnCurrentPlan'
+    >
+  ) =>
+    requestJson<{
+      id: string;
+      autoAddedProviderFamily?: { id: string; label: string; isNew: boolean } | null;
+      providerFamilyVisibility?: Record<string, boolean>;
+    }>('/api/admin/models', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -913,6 +1068,8 @@ export interface StreamChatCallbacks {
     modelId: string;
     modelName: string;
   }) => void;
+  onAgentStage?: (stage: AgentStageEvent) => void;
+  onAgentStep?: (step: AgentStepEvent) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     conversationId: string;
@@ -922,6 +1079,7 @@ export interface StreamChatCallbacks {
     creditsUsed: number;
     creditsBalance: number;
     latencyMs: number;
+    agentSteps?: AgentStepEvent[];
   }) => void;
   onError: (message: string) => void;
 }
@@ -932,7 +1090,11 @@ export async function streamChatRequest(
     projectId?: string | null;
     modelId: string;
     mode: WorkspaceMode;
+    agentMode?: CodingAgentMode;
+    agentEnabled?: boolean;
+    webSearchEnabled?: boolean;
     content: string;
+    autoMode?: boolean;
     modeOptions?: Record<string, string>;
     attachments?: AttachmentPayload[];
     idempotencyKey?: string;
@@ -1029,6 +1191,10 @@ export async function streamChatRequest(
           const parsed = JSON.parse(jsonStr);
           if (currentEvent === 'meta') {
             callbacks.onMeta?.(parsed);
+          } else if (currentEvent === 'agent') {
+            callbacks.onAgentStage?.(parsed as AgentStageEvent);
+          } else if (currentEvent === 'agent_step') {
+            callbacks.onAgentStep?.(parsed as AgentStepEvent);
           } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {
@@ -1045,12 +1211,15 @@ export async function streamChatRequest(
 }
 
 export interface GuestStreamCallbacks {
+  onAgentStage?: (stage: AgentStageEvent) => void;
+  onAgentStep?: (step: AgentStepEvent) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     assistantMessageId: string;
     inputTokens: number;
     outputTokens: number;
     latencyMs: number;
+    agentSteps?: AgentStepEvent[];
     used: number;
     remaining: number;
     limit: number;
@@ -1064,7 +1233,11 @@ export async function streamGuestChatRequest(
   payload: {
     content: string;
     modelId?: string;
+    autoMode?: boolean;
     mode: 'chat' | 'writing' | 'coding';
+    agentMode?: CodingAgentMode;
+    agentEnabled?: boolean;
+    webSearchEnabled?: boolean;
     modeOptions?: Record<string, string>;
     isVoiceMode?: boolean;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -1168,7 +1341,11 @@ export async function streamGuestChatRequest(
         if (!jsonStr) continue;
         try {
           const parsed = JSON.parse(jsonStr);
-          if (currentEvent === 'chunk') {
+          if (currentEvent === 'agent') {
+            callbacks.onAgentStage?.(parsed as AgentStageEvent);
+          } else if (currentEvent === 'agent_step') {
+            callbacks.onAgentStep?.(parsed as AgentStepEvent);
+          } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {
             callbacks.onDone(parsed);

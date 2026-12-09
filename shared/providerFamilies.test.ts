@@ -7,6 +7,7 @@ import {
   groupModelsForAdminCatalog,
   isModelVisibleForFamilySettings,
   parseProviderFamilyVisibility,
+  resolveEconomicalModelForFamily,
 } from './providerFamilies';
 
 function makeModel(overrides: Partial<AIModelRecord>): AIModelRecord {
@@ -15,16 +16,16 @@ function makeModel(overrides: Partial<AIModelRecord>): AIModelRecord {
     providerId: 'prov-openrouter',
     providerName: 'OpenRouter',
     providerSlug: 'openrouter',
-    modelKey: 'openrouter/free',
+    modelKey: 'openai/gpt-6-luna',
     displayName: 'Test Model',
     description: 'Test',
     capabilities: ['chat', 'writing', 'coding'],
     creditCostBase: 0,
-    creditCostPer1kTokens: 0,
-    providerInputCostPer1m: 0,
-    providerOutputCostPer1m: 0,
-    maxInputTokens: 128000,
-    maxOutputTokens: 4096,
+    creditCostPer1kTokens: 400,
+    providerInputCostPer1m: 0.1,
+    providerOutputCostPer1m: 0.5,
+    maxInputTokens: 200000,
+    maxOutputTokens: 16384,
     minPlanTier: 0,
     isActive: true,
     providerActive: true,
@@ -36,51 +37,49 @@ function makeModel(overrides: Partial<AIModelRecord>): AIModelRecord {
 
 const catalog: AIModelRecord[] = [
   makeModel({
-    id: 'mdl-or-gemma-4-31b',
-    modelKey: 'google/gemma-4-31b-it:free',
-    displayName: 'Gemma 4 31B',
+    id: 'mdl-or-gpt6-luna',
+    modelKey: 'openai/gpt-6-luna',
+    displayName: 'GPT-6 Luna',
+    minPlanTier: 0,
+    creditCostPer1kTokens: 400,
     isActive: true,
   }),
   makeModel({
-    id: 'mdl-or-free-router',
-    modelKey: 'openrouter/free',
-    displayName: 'Free Models Router',
-    isActive: true,
-  }),
-  makeModel({
-    id: 'mdl-or-gpt4o',
-    modelKey: 'openai/gpt-4o',
-    displayName: 'GPT-4o',
-    isActive: true,
-  }),
-  makeModel({
-    id: 'mdl-or-gpt5-luna',
-    modelKey: 'openai/gpt-5.6-luna',
-    displayName: 'GPT-5.6 Luna',
+    id: 'mdl-or-gpt62-astra',
+    modelKey: 'openai/gpt-6.2-astra',
+    displayName: 'GPT-6.2 Astra',
+    minPlanTier: 2,
+    creditCostPer1kTokens: 18000,
     isActive: false,
   }),
   makeModel({
-    id: 'mdl-gemini-hydrogen',
-    providerId: 'prov-google',
-    providerName: 'Google Gemini',
-    providerSlug: 'google',
-    modelKey: 'gemini-4-hydrogen',
+    id: 'mdl-or-gemini-4-hydrogen',
+    modelKey: 'google/gemini-4-hydrogen',
     displayName: 'Gemini 4 Hydrogen',
+    minPlanTier: 0,
+    creditCostPer1kTokens: 3000,
     isActive: true,
   }),
   makeModel({
     id: 'mdl-or-claude-sonnet',
     modelKey: 'anthropic/claude-sonnet-5.5',
     displayName: 'Claude Sonnet 5.5',
+    minPlanTier: 1,
+    creditCostPer1kTokens: 6000,
     isActive: true,
   }),
   makeModel({
-    id: 'mdl-imagen-4',
-    providerId: 'prov-google',
-    providerName: 'Google Gemini',
-    providerSlug: 'google',
-    modelKey: 'imagen-4.0-generate-001',
-    displayName: 'Imagen 4',
+    id: 'mdl-or-grok-47',
+    modelKey: 'x-ai/grok-4.7',
+    displayName: 'Grok 4.7',
+    minPlanTier: 2,
+    creditCostPer1kTokens: 4800,
+    isActive: true,
+  }),
+  makeModel({
+    id: 'mdl-or-nano-banana-21',
+    modelKey: 'google/gemini-nano-banana-2.1',
+    displayName: 'Nano Banana 2.1',
     capabilities: ['image'],
     isActive: true,
   }),
@@ -91,68 +90,170 @@ test('parseProviderFamilyVisibility handles valid JSON, partial objects, and cor
   assert.deepEqual(parseProviderFamilyVisibility('not-json'), DEFAULT_PROVIDER_FAMILY_VISIBILITY);
   assert.deepEqual(
     parseProviderFamilyVisibility(JSON.stringify({ claude: false, chatgpt: true })),
-    { free: true, chatgpt: true, gemini: true, claude: false }
+    { chatgpt: true, gemini: true, claude: false, grok: true }
   );
-  assert.deepEqual(parseProviderFamilyVisibility({ free: false, gemini: false }), {
-    free: false,
+  assert.deepEqual(parseProviderFamilyVisibility({ grok: false, gemini: false }), {
     chatgpt: true,
     gemini: false,
     claude: true,
+    grok: false,
   });
 });
 
 test('isModelVisibleForFamilySettings hides chat models from disabled families while preserving image models', () => {
-  const vis = { free: true, chatgpt: true, gemini: true, claude: false };
+  const vis = { chatgpt: true, gemini: true, claude: false, grok: true };
   const claudeModel = catalog.find((m) => m.id === 'mdl-or-claude-sonnet')!;
-  const gptModel = catalog.find((m) => m.id === 'mdl-or-gpt4o')!;
-  const imageModel = catalog.find((m) => m.id === 'mdl-imagen-4')!;
+  const gptModel = catalog.find((m) => m.id === 'mdl-or-gpt6-luna')!;
+  const grokModel = catalog.find((m) => m.id === 'mdl-or-grok-47')!;
+  const imageModel = catalog.find((m) => m.id === 'mdl-or-nano-banana-21')!;
 
   assert.equal(isModelVisibleForFamilySettings(claudeModel, vis), false);
   assert.equal(isModelVisibleForFamilySettings(gptModel, vis), true);
+  assert.equal(isModelVisibleForFamilySettings(grokModel, vis), true);
   assert.equal(isModelVisibleForFamilySettings(imageModel, vis), true);
 });
 
-test('getVisibleProviderFamilies excludes disabled families and families with zero active models', () => {
+test('getVisibleProviderFamilies enforces ChatGPT -> Gemini -> Claude -> Grok order and excludes disabled/empty families', () => {
   const activeModels = catalog.filter((m) => m.isActive);
   const allVisible = getVisibleProviderFamilies(activeModels, DEFAULT_PROVIDER_FAMILY_VISIBILITY);
   assert.deepEqual(
     allVisible.map((f) => f.id),
-    ['free', 'chatgpt', 'gemini', 'claude']
+    ['chatgpt', 'gemini', 'claude', 'grok']
   );
 
-  // Disabling claude removes claude from user switcher
   const noClaude = getVisibleProviderFamilies(activeModels, { claude: false });
   assert.deepEqual(
     noClaude.map((f) => f.id),
-    ['free', 'chatgpt', 'gemini']
+    ['chatgpt', 'gemini', 'grok']
   );
 
-  // Removing all GPT models automatically hides chatgpt even if toggle is true
-  const withoutGpt = activeModels.filter((m) => m.id !== 'mdl-or-gpt4o');
-  const autoHidden = getVisibleProviderFamilies(withoutGpt, DEFAULT_PROVIDER_FAMILY_VISIBILITY);
+  const withoutGrok = activeModels.filter((m) => m.id !== 'mdl-or-grok-47');
+  const autoHidden = getVisibleProviderFamilies(withoutGrok, DEFAULT_PROVIDER_FAMILY_VISIBILITY);
   assert.deepEqual(
     autoHidden.map((f) => f.id),
-    ['free', 'gemini', 'claude']
+    ['chatgpt', 'gemini', 'claude']
   );
 });
 
-test('groupModelsForAdminCatalog separates Free, ChatGPT, Gemini, Claude, and Media with accurate counts', () => {
-  const groups = groupModelsForAdminCatalog(catalog);
+test('groupModelsForAdminCatalog separates ChatGPT, Gemini, Claude, Grok, Image, and Video with cross-capability inclusion', () => {
+  const extendedCatalog: AIModelRecord[] = [
+    ...catalog,
+    makeModel({
+      id: 'mdl-or-gpt54-image-2',
+      modelKey: 'openai/gpt-5.4-image-2',
+      displayName: 'GPT-5.4 Image 2',
+      capabilities: ['image'],
+      minPlanTier: 2,
+      creditCostBase: 35000,
+      creditCostPer1kTokens: 0,
+      isActive: true,
+    }),
+    makeModel({
+      id: 'mdl-or-gpt-hybrid',
+      modelKey: 'openai/gpt-hybrid-image',
+      displayName: 'GPT Hybrid Chat+Image',
+      capabilities: ['chat', 'image'],
+      minPlanTier: 1,
+      creditCostPer1kTokens: 4000,
+      isActive: true,
+    }),
+    makeModel({
+      id: 'mdl-or-claude-video-future',
+      modelKey: 'anthropic/claude-video-future',
+      displayName: 'Claude Video Future',
+      capabilities: ['chat', 'video'],
+      minPlanTier: 2,
+      creditCostPer1kTokens: 8000,
+      isActive: true,
+    }),
+    makeModel({
+      id: 'mdl-or-gemini-omni-12-video',
+      modelKey: 'google/gemini-omni-1.2-flash',
+      displayName: 'Gemini Omni 1.2 Video',
+      capabilities: ['video'],
+      minPlanTier: 2,
+      creditCostBase: 250000,
+      creditCostPer1kTokens: 0,
+      isActive: true,
+    }),
+  ];
+
+  const groups = groupModelsForAdminCatalog(extendedCatalog);
   assert.deepEqual(
     groups.map((g) => g.id),
-    ['free', 'chatgpt', 'gemini', 'claude', 'media']
+    ['chatgpt', 'gemini', 'claude', 'grok', 'image', 'video']
   );
 
-  const freeGroup = groups.find((g) => g.id === 'free')!;
-  assert.equal(freeGroup.models[0].id, 'mdl-or-free-router');
-  assert.equal(freeGroup.activeCount, 2);
-  assert.equal(freeGroup.totalCount, 2);
-
   const gptGroup = groups.find((g) => g.id === 'chatgpt')!;
-  assert.equal(gptGroup.activeCount, 1);
-  assert.equal(gptGroup.totalCount, 2);
+  assert.equal(gptGroup.totalCount, 3);
+  assert.ok(gptGroup.models.some((m) => m.id === 'mdl-or-gpt-hybrid'));
 
-  const mediaGroup = groups.find((g) => g.id === 'media')!;
-  assert.equal(mediaGroup.isChatProviderFamily, false);
-  assert.equal(mediaGroup.totalCount, 1);
+  const claudeGroup = groups.find((g) => g.id === 'claude')!;
+  assert.equal(claudeGroup.totalCount, 2);
+  assert.ok(claudeGroup.models.some((m) => m.id === 'mdl-or-claude-video-future'));
+
+  const imageGroup = groups.find((g) => g.id === 'image')!;
+  assert.equal(imageGroup.isChatProviderFamily, false);
+  assert.equal(imageGroup.totalCount, 3);
+  assert.ok(imageGroup.models.some((m) => m.id === 'mdl-or-gpt54-image-2'));
+  assert.ok(imageGroup.models.some((m) => m.id === 'mdl-or-gpt-hybrid'));
+  assert.ok(imageGroup.models.some((m) => m.id === 'mdl-or-nano-banana-21'));
+
+  const videoGroup = groups.find((g) => g.id === 'video')!;
+  assert.equal(videoGroup.isChatProviderFamily, false);
+  assert.equal(videoGroup.totalCount, 2);
+  assert.ok(videoGroup.models.some((m) => m.id === 'mdl-or-gemini-omni-12-video'));
+  assert.ok(videoGroup.models.some((m) => m.id === 'mdl-or-claude-video-future'));
+});
+
+test('resolveEconomicalModelForFamily always selects the lowest-credit accessible model and respects vision needs', () => {
+  const gptModels: AIModelRecord[] = [
+    makeModel({
+      id: 'mdl-gpt-pro',
+      modelKey: 'openai/gpt-6.2-astra-pro',
+      displayName: 'GPT-6.2 Astra Pro',
+      creditCostPer1kTokens: 24000,
+      minPlanTier: 2,
+      capabilities: ['chat', 'vision'],
+      accessibleOnCurrentPlan: true,
+    }),
+    makeModel({
+      id: 'mdl-gpt-mid',
+      modelKey: 'openai/gpt-6.1-terra',
+      displayName: 'GPT-6.1 Terra',
+      creditCostPer1kTokens: 3000,
+      minPlanTier: 1,
+      capabilities: ['chat', 'vision'],
+      accessibleOnCurrentPlan: true,
+    }),
+    makeModel({
+      id: 'mdl-gpt-cheap-no-vision',
+      modelKey: 'openai/gpt-6-mini-text',
+      displayName: 'GPT-6 Mini Text',
+      creditCostPer1kTokens: 200,
+      minPlanTier: 0,
+      capabilities: ['chat'],
+      accessibleOnCurrentPlan: true,
+    }),
+    makeModel({
+      id: 'mdl-gpt-cheap-locked',
+      modelKey: 'openai/gpt-6-promo',
+      displayName: 'GPT-6 Promo',
+      creditCostPer1kTokens: 100,
+      minPlanTier: 2,
+      capabilities: ['chat', 'vision'],
+      accessibleOnCurrentPlan: false,
+    }),
+  ];
+
+  const cheapestAccessible = resolveEconomicalModelForFamily(gptModels, 'chatgpt');
+  assert.equal(cheapestAccessible?.id, 'mdl-gpt-cheap-no-vision');
+
+  const cheapestWithVision = resolveEconomicalModelForFamily(gptModels, 'chatgpt', {
+    requireVision: true,
+  });
+  assert.equal(cheapestWithVision?.id, 'mdl-gpt-mid');
+
+  const guestCheapest = resolveEconomicalModelForFamily(gptModels, 'chatgpt', { isGuest: true });
+  assert.equal(guestCheapest?.id, 'mdl-gpt-cheap-no-vision');
 });

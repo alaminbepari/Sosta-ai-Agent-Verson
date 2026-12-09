@@ -10,6 +10,10 @@ import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
 import { buildAssetLinksPayload } from './shared/twaUtils';
 import { isMethodDowngradedApiPath } from './src/lib/apiRetryUtils';
+import {
+  serveSandboxDistRequest,
+  startLocalPreviewRuntimeServer,
+} from './server/previewRuntime';
 
 initDatabase();
 void hydratePaymentConfigFromFirestore();
@@ -57,6 +61,8 @@ async function startServer() {
 
   app.get('/api/android-apk', (_req, res) => {
     const candidates = [
+      path.resolve(process.cwd(), 'public/downloads/SostaAI-Android.apk'),
+      path.resolve(process.cwd(), 'dist/downloads/SostaAI-Android.apk'),
       path.resolve(process.cwd(), 'public/downloads/Zelora-AI-Android.apk'),
       path.resolve(process.cwd(), 'dist/downloads/Zelora-AI-Android.apk'),
     ];
@@ -122,6 +128,14 @@ async function startServer() {
     workspaceRouter
   );
   app.use('/api/admin', verifySameOriginMutation, adminRouter);
+
+  // Fallback origin route for hosted proxies if dedicated preview port isn't reachable
+  app.use('/preview-site', (req, res, next) => {
+    if (serveSandboxDistRequest(req.url || '/', res)) {
+      return;
+    }
+    next();
+  });
 
   // Detect proxy 302 redirects that downgraded a POST-only API route to GET
   app.use('/api', (req, res) => {
@@ -202,6 +216,15 @@ export function injectQuery(url) {
       appType: 'spa',
     });
     app.use(vite.middlewares);
+  }
+
+  try {
+    const previewPort = await startLocalPreviewRuntimeServer(
+      Number(process.env.PREVIEW_PORT || 3100)
+    );
+    console.log(`SostaAI preview runtime listening on http://localhost:${previewPort}`);
+  } catch (err) {
+    console.warn('Preview runtime port binding skipped:', err instanceof Error ? err.message : err);
   }
 
   app.listen(port, '0.0.0.0', () => {

@@ -8,8 +8,9 @@
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "node -e \"const fs=require('fs');for(const p of ['dist','server.js'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "lint": "tsc --noEmit && eslint .",
+    "test": "node -e \"const fs=require('fs'),path=require('path'),cp=require('child_process');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.name==='node_modules'||e.name==='dist'||e.name==='dev-dist'?[]:e.isDirectory()?walk(path.join(d,e.name)):e.name.endsWith('.test.ts')?[path.join(d,e.name)]:[]);cp.execFileSync(process.execPath,['--import','tsx','--test',...walk('.')],{stdio:'inherit'});\""
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -28,6 +29,7 @@
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "react-is": "^19.0.1",
     "react-markdown": "^10.1.0",
     "recharts": "^3.11.2",
     "remark-gfm": "^4.0.1",
@@ -41,7 +43,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

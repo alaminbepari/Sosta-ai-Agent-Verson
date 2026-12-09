@@ -97,6 +97,7 @@ interface VoiceChatOverlayProps {
   isStreaming: boolean;
   streamingText: string;
   latestReply: { id: number; text: string } | null;
+  voiceServerAvailable?: boolean;
   onSendVoicePrompt: (spokenText: string) => void;
   onStopStreaming: () => void;
   onNewChat?: () => void;
@@ -110,6 +111,7 @@ export function VoiceChatOverlay({
   isStreaming,
   streamingText,
   latestReply,
+  voiceServerAvailable = true,
   onSendVoicePrompt,
   onStopStreaming,
   onNewChat,
@@ -322,6 +324,15 @@ export function VoiceChatOverlay({
     const recorder = recorderRef.current;
     const fallbackPreview = safeTrim(interimPreviewRef.current);
 
+    if (!voiceServerAvailable || useBrowserSttFallbackRef.current) {
+      if (fallbackPreview) {
+        interimPreviewRef.current = '';
+        stopPreviewRecognition();
+        dispatchTranscribedText(fallbackPreview);
+      }
+      return;
+    }
+
     if (!recorder || recorder.state === 'inactive') {
       if (fallbackPreview) {
         interimPreviewRef.current = '';
@@ -431,7 +442,9 @@ export function VoiceChatOverlay({
 
       setStatusNotice(
         isEndpointOrServiceError
-          ? 'Voice service is reconnecting. Please refresh and try speaking again.'
+          ? status === 503 && errMsg
+            ? errMsg
+            : 'Voice service is reconnecting. Please refresh and try speaking again.'
           : formatVoiceErrorMessage(err) || 'Could not hear clearly. Try speaking again.'
       );
       if (!micMutedRef.current && !isStreamingRef.current) {
@@ -442,7 +455,7 @@ export function VoiceChatOverlay({
         }, 900);
       }
     }
-  }, [dispatchTranscribedText, stopMicHardware, stopPreviewRecognition]);
+  }, [dispatchTranscribedText, stopMicHardware, stopPreviewRecognition, voiceServerAvailable]);
 
   const startListeningSegment = useCallback(() => {
     if (!openRef.current || micMutedRef.current || isStreamingRef.current) return;
@@ -569,6 +582,25 @@ export function VoiceChatOverlay({
   }, [startListeningSegment]);
 
   const ensureMicAndStartLoop = useCallback(async () => {
+    const SpeechRec = getSpeechRecognitionCtor();
+    if (!voiceServerAvailable) {
+      if (SpeechRec) {
+        useBrowserSttFallbackRef.current = true;
+        stopMicHardware();
+        setStatusNotice(null);
+        startListeningSegment();
+        return;
+      }
+      setStatusNotice(
+        'Live voice input in this browser requires Chrome/Edge speech recognition while Google Gemini voice is disabled.'
+      );
+      setMicMuted(true);
+      micMutedRef.current = true;
+      setPhase('muted');
+      phaseRef.current = 'muted';
+      return;
+    }
+
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setStatusNotice('Microphone access is not available in this browser.');
       return;
@@ -659,7 +691,7 @@ export function VoiceChatOverlay({
       setPhase('muted');
       phaseRef.current = 'muted';
     }
-  }, [commitRecordedTurn, startListeningSegment]);
+  }, [commitRecordedTurn, startListeningSegment, stopMicHardware, voiceServerAvailable]);
 
   const speakWithBrowserFallback = useCallback(
     (rawText: string, gen: number) => {
@@ -747,6 +779,11 @@ export function VoiceChatOverlay({
       setPhase('speaking');
       phaseRef.current = 'speaking';
 
+      if (!voiceServerAvailable) {
+        speakWithBrowserFallback(rawText, gen);
+        return;
+      }
+
       try {
         // Primary: Gemini 3.8 Flash-Lite natural multilingual neural TTS
         const tts = await api.synthesizeVoiceSpeech({ text: rawText, voiceName: 'Kore' });
@@ -807,7 +844,7 @@ export function VoiceChatOverlay({
       return;
     }
 
-    useBrowserSttFallbackRef.current = false;
+    useBrowserSttFallbackRef.current = !voiceServerAvailable && Boolean(getSpeechRecognitionCtor());
     setMicMuted(false);
     micMutedRef.current = false;
     setLiveTranscript('');

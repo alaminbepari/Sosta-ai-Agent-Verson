@@ -168,6 +168,11 @@ export function AdminPortalGate({
         setError(null);
       } else if (code === 'auth/popup-blocked') {
         setError('Pop-up was blocked by your browser. Please allow pop-ups or use email & password.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(
+          `Google Sign-In is not authorized for "${host}" in Firebase Console. Add "${host}" to Authentication → Settings → Authorized domains, or sign in with email & password.`
+        );
       } else {
         setError(err instanceof Error ? err.message : 'Google administrator sign-in failed.');
       }

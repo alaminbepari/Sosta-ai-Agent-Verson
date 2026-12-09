@@ -1,6 +1,5 @@
 import { useId } from 'react';
-import { Sparkles } from 'lucide-react';
-import type { AIProviderFamilyId } from '../lib/providerFamilyUtils';
+import { getProviderFamilyMeta, type AIProviderFamilyId } from '../lib/providerFamilyUtils';
 
 interface ProviderBrandLogoProps {
   family: AIProviderFamilyId;
@@ -8,9 +7,43 @@ interface ProviderBrandLogoProps {
   className?: string;
 }
 
+const DYNAMIC_BRAND_COLORS: Record<string, string> = {
+  deepseek: 'bg-[#4D6BFE] text-white',
+  'meta-llama': 'bg-[#0668E1] text-white',
+  qwen: 'bg-[#615CED] text-white',
+  mistralai: 'bg-[#F54E00] text-white',
+  perplexity: 'bg-[#20808D] text-white',
+  cohere: 'bg-[#39594D] text-white',
+  moonshotai: 'bg-[#111827] text-white dark:bg-[#F3F4F6] dark:text-[#111827]',
+  minimax: 'bg-[#E11D48] text-white',
+  'z-ai': 'bg-[#2563EB] text-white',
+  nvidia: 'bg-[#76B900] text-white',
+  amazon: 'bg-[#FF9900] text-[#111827]',
+  microsoft: 'bg-[#00A4EF] text-white',
+};
+
+function getBrandAccentClass(family: string): string {
+  const key = family.toLowerCase();
+  if (DYNAMIC_BRAND_COLORS[key]) return DYNAMIC_BRAND_COLORS[key];
+  const palette = [
+    'bg-[#3B5BFF] text-white',
+    'bg-[#0D9488] text-white',
+    'bg-[#7C3AED] text-white',
+    'bg-[#D97706] text-white',
+    'bg-[#0284C7] text-white',
+    'bg-[#475569] text-white',
+  ];
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
 /**
- * Renders the recognizable official brand mark for ChatGPT (OpenAI),
- * Gemini (Google), Claude (Anthropic), and the Free Model suite.
+ * Renders official brand marks for ChatGPT (OpenAI), Gemini (Google),
+ * Claude (Anthropic), and Grok (xAI), plus crisp monogram badges for any
+ * dynamically auto-added OpenRouter vendor family (DeepSeek, Meta Llama, Qwen, Mistral, etc.).
  */
 export function ProviderBrandLogo({
   family,
@@ -21,7 +54,6 @@ export function ProviderBrandLogo({
   const dim = size === 'sm' ? 'w-4 h-4' : 'w-[18px] h-[18px]';
 
   if (family === 'chatgpt') {
-    // Official OpenAI geometric blossom mark
     return (
       <svg
         viewBox="0 0 24 24"
@@ -35,7 +67,6 @@ export function ProviderBrandLogo({
   }
 
   if (family === 'gemini') {
-    // Official Google Gemini 4-point sparkle mark
     return (
       <svg
         viewBox="0 0 24 24"
@@ -59,7 +90,6 @@ export function ProviderBrandLogo({
   }
 
   if (family === 'claude') {
-    // Official Anthropic Claude warm terracotta starburst mark
     return (
       <svg
         viewBox="0 0 24 24"
@@ -72,11 +102,52 @@ export function ProviderBrandLogo({
     );
   }
 
-  // Default: Free Model (OpenRouter zero-cost suite)
+  if (family === 'grok') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={`${dim} shrink-0 text-[#111111] dark:text-[#F5F5F5] ${className}`}
+      >
+        <path
+          d="M18.9 5.1C15.5 2.4 10.4 2.7 7.1 6C3.7 9.4 3.4 14.7 6.3 18.4C9.2 22.1 14.5 22.7 18.2 19.7C20.5 17.8 21.6 15 21.3 12.2"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+        <path
+          d="M8.4 15.6L20.5 3.5"
+          stroke="currentColor"
+          strokeWidth="2.25"
+          strokeLinecap="round"
+        />
+        <path
+          d="M8.8 9.2L15.4 15.8"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+
+  // Dynamic brand monogram for auto-added AI providers (DeepSeek, Meta Llama, Qwen, Mistral, etc.)
+  const meta = getProviderFamilyMeta(family);
+  const words = meta.shortLabel.split(/\s+/).filter(Boolean);
+  const initials =
+    words.length >= 2
+      ? `${words[0][0]}${words[1][0]}`.toUpperCase()
+      : meta.shortLabel.slice(0, 2).toUpperCase();
+
   return (
-    <Sparkles
+    <span
       aria-hidden="true"
-      className={`${dim} shrink-0 text-[#10B981] ${className}`}
-    />
+      className={`${dim} rounded-[5px] inline-flex items-center justify-center font-display font-bold leading-none select-none shrink-0 ${
+        size === 'sm' ? 'text-[8.5px]' : 'text-[9.5px]'
+      } ${getBrandAccentClass(family)} ${className}`}
+    >
+      {initials}
+    </span>
   );
 }

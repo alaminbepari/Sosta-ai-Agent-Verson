@@ -57,10 +57,10 @@ export function PWAInstallButton({ siteName = 'SostaAI', compact = false }: PWAI
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <img
-                  src="/pwa-192x192.png"
+                  src="/sostaai-logo.png"
                   alt={`${siteName} icon`}
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-[20%] shrink-0 shadow-sm"
+                  className="w-12 h-12 rounded-[20%] shrink-0 shadow-sm object-cover"
                 />
                 <div>
                   <h3

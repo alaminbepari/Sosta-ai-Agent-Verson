@@ -38,6 +38,14 @@ export function formatModelTriggerLabel(model: AIModelRecord | null, fallback = 
   return trimmed || fallback;
 }
 
+function formatCompactCredits(amount: number): string {
+  if (amount >= 1000) {
+    const k = amount / 1000;
+    return `${Number.isInteger(k) ? k : Number(k.toFixed(1))}k`;
+  }
+  return String(Math.round(amount));
+}
+
 /**
  * Builds structured display metadata for each option in the animated model dropdown.
  */
@@ -46,10 +54,12 @@ export function buildModelOptionMeta(
   isGuest: boolean
 ): ModelDropdownOptionMeta {
   const requiresUpgrade = !isGuest && model.accessibleOnCurrentPlan === false;
-  const creditLabel =
-    model.creditCostBase <= 0
-      ? 'Free'
-      : `${model.creditCostBase} cr`;
+  let creditLabel = 'Free';
+  if (model.creditCostBase > 0) {
+    creditLabel = `${formatCompactCredits(model.creditCostBase)} cr`;
+  } else if (model.creditCostPer1kTokens > 0) {
+    creditLabel = `${formatCompactCredits(model.creditCostPer1kTokens)} cr/1k`;
+  }
 
   const subtitle = model.description?.trim()
     ? model.description.trim()

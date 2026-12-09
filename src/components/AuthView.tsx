@@ -173,6 +173,11 @@ export function AuthView({
         setNotice('Google sign-in popup was closed. Click again whenever you are ready.');
       } else if (code === 'auth/popup-blocked') {
         setError('Your browser blocked the Google sign-in popup. Please allow popups and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(
+          `Google Sign-In is not authorized for "${host}" in Firebase Authentication yet. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, or sign in with email or phone below.`
+        );
       } else {
         setError(err instanceof Error ? err.message : 'Google sign-in failed. Please try again.');
       }
@@ -474,10 +479,10 @@ export function AuthView({
         <div>
           <div className="text-center mb-6 sm:mb-7 pt-1 sm:pt-0">
             <img
-              src="/pwa-192x192.png"
+              src="/sostaai-logo.png"
               alt={siteName}
               referrerPolicy="no-referrer"
-              className="w-12 h-12 mx-auto mb-3 rounded-[20%] shadow-sm object-cover"
+              className="w-14 h-14 mx-auto mb-3 rounded-[20%] shadow-sm object-cover"
             />
             <h1
               id="auth-dialog-title"
@@ -487,7 +492,9 @@ export function AuthView({
             </h1>
             <p className="mt-2.5 text-[14.5px] sm:text-[15px] leading-[1.45] text-[#5C5C5C] dark:text-[#B4B4B8] max-w-[300px] mx-auto">
               {reasonMessage ||
-                'Log in to work with smarter models, create visuals, and save your chats.'}
+                (initialMode === 'register'
+                  ? 'Sign up to work with smarter models, create visuals, and save your chats.'
+                  : 'Log in to work with smarter models, create visuals, and save your chats.')}
             </p>
           </div>
 
@@ -1153,10 +1160,10 @@ export function AuthView({
         <div className="flex items-center justify-between mb-6">
           <div className="flex items-center gap-2.5">
             <img
-              src="/pwa-192x192.png"
+              src="/sostaai-logo.png"
               alt={siteName}
               referrerPolicy="no-referrer"
-              className="w-9 h-9 rounded-[20%] shadow-xs object-cover shrink-0"
+              className="w-11 h-11 rounded-[20%] shadow-xs object-cover shrink-0"
             />
             <div>
               <p className="font-display text-lg font-bold tracking-tight text-[#0D0D0D] dark:text-white">

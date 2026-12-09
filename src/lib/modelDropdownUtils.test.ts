@@ -45,17 +45,23 @@ test('formatModelTriggerLabel trims name and falls back gracefully', () => {
   assert.equal(formatModelTriggerLabel(null, 'Zelora AI'), 'Zelora AI');
 });
 
-test('buildModelOptionMeta handles free, credited, and upgrade-locked models', () => {
+test('buildModelOptionMeta handles free, base-credited, per-1k-token, and upgrade-locked models', () => {
   const normal = buildModelOptionMeta(sampleModel, false);
   assert.equal(normal.creditLabel, '1 cr');
   assert.equal(normal.requiresUpgrade, false);
 
-  const locked = buildModelOptionMeta(
-    { ...sampleModel, creditCostBase: 0, accessibleOnCurrentPlan: false },
+  const per1k = buildModelOptionMeta(
+    { ...sampleModel, creditCostBase: 0, creditCostPer1kTokens: 2400, accessibleOnCurrentPlan: false },
     false
   );
-  assert.equal(locked.creditLabel, 'Free');
-  assert.equal(locked.requiresUpgrade, true);
+  assert.equal(per1k.creditLabel, '2.4k cr/1k');
+  assert.equal(per1k.requiresUpgrade, true);
+
+  const trulyFree = buildModelOptionMeta(
+    { ...sampleModel, creditCostBase: 0, creditCostPer1kTokens: 0 },
+    false
+  );
+  assert.equal(trulyFree.creditLabel, 'Free');
 
   const guestLocked = buildModelOptionMeta(
     { ...sampleModel, accessibleOnCurrentPlan: false },

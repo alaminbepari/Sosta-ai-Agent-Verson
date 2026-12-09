@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  OFFICIAL_PROVIDER_PRESETS,
+  probeProviderLiveConnection,
+  searchHubDiscoveredModels,
+  type HubDiscoveredModel,
+} from './providerModelHub';
+import { classifyModelProviderFamily } from '../shared/providerFamilies';
+
+test('OFFICIAL_PROVIDER_PRESETS includes OpenRouter, Google Gemini, OpenAI, and Anthropic Claude', () => {
+  const slugs = OFFICIAL_PROVIDER_PRESETS.map((p) => p.slug);
+  assert.ok(slugs.includes('openrouter'));
+  assert.ok(slugs.includes('google'));
+  assert.ok(slugs.includes('openai'));
+  assert.ok(slugs.includes('anthropic'));
+  assert.ok(slugs.includes('deepseek'));
+  assert.ok(slugs.includes('xai'));
+});
+
+test('searchHubDiscoveredModels filters and ranks multi-route models accurately', () => {
+  const sample: HubDiscoveredModel[] = [
+    {
+      modelKey: 'gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      description: 'Official Google Gemini',
+      providerId: 'prov-google',
+      providerSlug: 'google',
+      providerName: 'Google Gemini',
+      vendorFamilyId: 'gemini',
+      vendorFamilyLabel: 'Gemini',
+      capabilities: ['chat', 'coding', 'vision', 'reasoning'],
+      providerInputCostPer1m: 1.25,
+      providerOutputCostPer1m: 10,
+      creditCostBase: 0,
+      creditCostPer1kTokens: 1200,
+      maxInputTokens: 1048576,
+      maxOutputTokens: 65536,
+      minPlanTier: 2,
+      createdTimestamp: 1760000000,
+      source: 'live',
+    },
+    {
+      modelKey: 'gpt-4.1-mini',
+      displayName: 'GPT-4.1 Mini',
+      description: 'Official OpenAI GPT',
+      providerId: 'prov-openai',
+      providerSlug: 'openai',
+      providerName: 'OpenAI (GPT)',
+      vendorFamilyId: 'chatgpt',
+      vendorFamilyLabel: 'ChatGPT',
+      capabilities: ['chat', 'coding', 'vision'],
+      providerInputCostPer1m: 0.4,
+      providerOutputCostPer1m: 1.6,
+      creditCostBase: 0,
+      creditCostPer1kTokens: 500,
+      maxInputTokens: 1000000,
+      maxOutputTokens: 32768,
+      minPlanTier: 0,
+      createdTimestamp: 1759000000,
+      source: 'catalog',
+    },
+    {
+      modelKey: 'claude-sonnet-4-5-20250929',
+      displayName: 'Claude Sonnet 4.5',
+      description: 'Official Anthropic Claude',
+      providerId: 'prov-anthropic',
+      providerSlug: 'anthropic',
+      providerName: 'Anthropic (Claude)',
+      vendorFamilyId: 'claude',
+      vendorFamilyLabel: 'Claude',
+      capabilities: ['chat', 'coding', 'vision', 'reasoning'],
+      providerInputCostPer1m: 3,
+      providerOutputCostPer1m: 15,
+      creditCostBase: 0,
+      creditCostPer1kTokens: 2000,
+      maxInputTokens: 200000,
+      maxOutputTokens: 64000,
+      minPlanTier: 2,
+      createdTimestamp: 1761000000,
+      source: 'catalog',
+    },
+  ];
+
+  const geminiMatches = searchHubDiscoveredModels(sample, 'gemini', 10);
+  assert.equal(geminiMatches.length, 1);
+  assert.equal(geminiMatches[0].modelKey, 'gemini-2.5-pro');
+
+  const claudeMatches = searchHubDiscoveredModels(sample, 'anthropic claude', 10);
+  assert.equal(claudeMatches.length, 1);
+  assert.equal(claudeMatches[0].providerSlug, 'anthropic');
+});
+
+test('classifyModelProviderFamily honors explicit assignedFamilyId override', () => {
+  const assigned = classifyModelProviderFamily({
+    id: 'mdl-custom-1',
+    modelKey: 'custom/fast-model',
+    displayName: 'Custom Fast Model',
+    capabilities: ['chat'],
+    providerSlug: 'openrouter',
+    assignedFamilyId: 'gemini',
+  });
+  assert.equal(assigned, 'gemini');
+});
+
+test('probeProviderLiveConnection blocks private/loopback URLs (SSRF guard)', async () => {
+  const prevKey = process.env.TEST_SSRF_KEY;
+  process.env.TEST_SSRF_KEY = 'sk-test-valid-length-key-12345';
+  try {
+    const res = await probeProviderLiveConnection({
+      id: 'prov-evil',
+      slug: 'evil',
+      name: 'Evil Local',
+      baseUrl: 'http://169.254.169.254/latest/meta-data',
+      envKeyName: 'TEST_SSRF_KEY',
+      isActive: true,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.message, /HTTPS|local|private/i);
+  } finally {
+    if (prevKey === undefined) delete process.env.TEST_SSRF_KEY;
+    else process.env.TEST_SSRF_KEY = prevKey;
+  }
+});

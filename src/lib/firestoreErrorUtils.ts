@@ -103,3 +103,22 @@ export function normalizeUsageLogMode(mode: unknown): UsageLogMode {
   }
   return 'chat';
 }
+
+export type FirestoreConfigProbeResult = 'valid' | 'invalid-config' | 'transient';
+
+/**
+ * Classifies an HTTP status returned by a lightweight Firestore REST probe
+ * (`documents/appConfig/settings` or `documents/test/connection`):
+ * - 200 / 401 / 403 -> database & project config are valid and reachable.
+ * - 400 / 404       -> project ID, API key, or database ID is misconfigured.
+ * - 408 / 429 / 5xx -> transient backend or proxy hiccup (not a config error).
+ */
+export function classifyFirestoreConfigProbeStatus(httpStatus: number): FirestoreConfigProbeResult {
+  if (httpStatus === 200 || httpStatus === 401 || httpStatus === 403) {
+    return 'valid';
+  }
+  if (httpStatus === 400 || httpStatus === 404) {
+    return 'invalid-config';
+  }
+  return 'transient';
+}

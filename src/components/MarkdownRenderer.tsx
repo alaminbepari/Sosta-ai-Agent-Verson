@@ -6,6 +6,7 @@ import { isSafeHttpUrl } from '../../shared/billingLogic';
 
 interface MarkdownRendererProps {
   content: string;
+  collapseCodeBlocks?: boolean;
 }
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -105,10 +106,48 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export const MarkdownRenderer = memo(function MarkdownRenderer({ content }: MarkdownRendererProps) {
+export const MarkdownRenderer = memo(function MarkdownRenderer({
+  content,
+  collapseCodeBlocks = false,
+}: MarkdownRendererProps) {
+  const components: Components = collapseCodeBlocks
+    ? {
+        ...MARKDOWN_COMPONENTS,
+        code({ className, children, ...props }) {
+          const match = /language-([\w-]+)/.exec(className || '');
+          const text = String(children).replace(/\n$/, '');
+          const isBlock = Boolean(match) || text.includes('\n');
+          if (isBlock && text.split('\n').length >= 6) {
+            const lang = match?.[1] || 'code';
+            return (
+              <div className="my-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#2C2C2C] bg-slate-50 dark:bg-[#1B1B1B] flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <span className="font-mono truncate">
+                  {lang.toUpperCase()} artifact · {text.split('\n').length} lines
+                </span>
+                <span className="text-[11px] font-medium text-[#4F6BFF] shrink-0">
+                  Rendered in Canvas →
+                </span>
+              </div>
+            );
+          }
+          if (isBlock) {
+            return <CodeBlock language={match?.[1] || 'code'} code={text} />;
+          }
+          return (
+            <code
+              className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1A2033] font-mono text-[13px] text-indigo-700 dark:text-indigo-300 break-words [overflow-wrap:anywhere]"
+              {...props}
+            >
+              {children}
+            </code>
+          );
+        },
+      }
+    : MARKDOWN_COMPONENTS;
+
   return (
     <div className="zelora-prose w-full max-w-full min-w-0 overflow-x-hidden text-[14.5px] sm:text-[15px] text-slate-800 dark:text-slate-200 break-words [overflow-wrap:anywhere]">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {content}
       </ReactMarkdown>
     </div>

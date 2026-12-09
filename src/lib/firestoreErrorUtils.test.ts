@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyFirestoreConfigProbeStatus,
   isBrowserOffline,
   isFirestoreOfflineError,
   isFirestorePermissionError,
@@ -69,4 +70,15 @@ test('normalizeUsageLogMode enforces allowed Firestore usageLog modes', () => {
   assert.equal(normalizeUsageLogMode('video'), 'video');
   assert.equal(normalizeUsageLogMode('unknown-mode'), 'chat');
   assert.equal(normalizeUsageLogMode(undefined), 'chat');
+});
+
+test('classifyFirestoreConfigProbeStatus distinguishes valid, misconfigured, and transient responses', () => {
+  assert.equal(classifyFirestoreConfigProbeStatus(200), 'valid');
+  assert.equal(classifyFirestoreConfigProbeStatus(403), 'valid');
+  assert.equal(classifyFirestoreConfigProbeStatus(401), 'valid');
+  assert.equal(classifyFirestoreConfigProbeStatus(404), 'invalid-config');
+  assert.equal(classifyFirestoreConfigProbeStatus(400), 'invalid-config');
+  assert.equal(classifyFirestoreConfigProbeStatus(503), 'transient');
+  assert.equal(classifyFirestoreConfigProbeStatus(429), 'transient');
+  assert.equal(classifyFirestoreConfigProbeStatus(0), 'transient');
 });

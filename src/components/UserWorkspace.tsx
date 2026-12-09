@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BarChart3,
@@ -66,8 +66,11 @@ import {
 } from '../../shared/twaUtils';
 import { api } from '../lib/api';
 import {
+  expandCollapseVariants,
   pageRouteVariants,
   popoverVariants,
+  staggerContainerVariants,
+  staggerItemVariants,
 } from '../lib/motionConfig';
 import {
   deleteFirestoreConversation,
@@ -81,16 +84,42 @@ import {
   upsertFirestoreProject,
 } from '../lib/firestoreSync';
 import { ChatInterface, type GuestQuotaState } from './ChatInterface';
-import { ImageStudio } from './ImageStudio';
-import { VideoStudio } from './VideoStudio';
-import {
-  SettingsProfileView,
-  SubscriptionBillingView,
-  UsageCreditsView,
-} from './AccountViews';
 import type { LegalDocType } from './LegalPageView';
 import { MobileSwipeDrawer } from './MobileSwipeDrawer';
 import { PWAInstallButton } from './PWAInstallButton';
+
+const ImageStudio = lazy(() =>
+  import('./ImageStudio').then((m) => ({ default: m.ImageStudio }))
+);
+const VideoStudio = lazy(() =>
+  import('./VideoStudio').then((m) => ({ default: m.VideoStudio }))
+);
+const SettingsProfileView = lazy(() =>
+  import('./AccountViews').then((m) => ({ default: m.SettingsProfileView }))
+);
+const SubscriptionBillingView = lazy(() =>
+  import('./AccountViews').then((m) => ({ default: m.SubscriptionBillingView }))
+);
+const UsageCreditsView = lazy(() =>
+  import('./AccountViews').then((m) => ({ default: m.UsageCreditsView }))
+);
+
+const LazyViewFallback = (
+  <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-sm text-[#6B6B6B] dark:text-[#A1A1AA]">
+    <div className="relative w-11 h-11 rounded-[20%] bg-white dark:bg-[#1E1E1E] shadow-sm ring-1 ring-black/5 dark:ring-white/10 flex items-center justify-center">
+      <img
+        src="/sostaai-mark.png"
+        alt=""
+        width={26}
+        height={26}
+        referrerPolicy="no-referrer"
+        className="w-6 h-6 rounded-[16%] object-contain"
+      />
+      <span className="zelora-spinner-ring absolute -inset-1 pointer-events-none" aria-hidden="true" />
+    </div>
+    <span className="text-xs font-medium tracking-wide">Loading…</span>
+  </div>
+);
 
 type WorkspaceSection =
   | 'chat'
@@ -169,7 +198,7 @@ export function UserWorkspace({
   );
   const [publicBillingCycle, setPublicBillingCycle] = useState<BillingCycle>('monthly');
   const [selectedModelId, setSelectedModelId] = useState(
-    user?.defaultModelId || 'mdl-or-free-router'
+    user?.defaultModelId || 'mdl-or-gpt6-luna'
   );
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -197,7 +226,7 @@ export function UserWorkspace({
   });
 
   const userId = user?.id ?? null;
-  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-free-router';
+  const userDefaultModelId = user?.defaultModelId ?? 'mdl-or-gpt6-luna';
 
   useEffect(() => {
     if (runtimeConfig?.promoCampaign) {
@@ -219,14 +248,19 @@ export function UserWorkspace({
         const res = await api.getModels();
         setModels(res.models);
         setSelectedModelId((prev) =>
-          res.models.length > 0 && !res.models.some((m) => m.id === prev) ? res.models[0].id : prev
+          res.models.length > 0 && !res.models.some((m) => m.id === prev)
+            ? res.models.find((m) => m.id === 'mdl-or-gpt6-luna')?.id || res.models[0].id
+            : prev
         );
       } else {
         setModels(catalog.models);
+        const preferredId = catalog.runtimeConfig?.defaultNewUserModelId || 'mdl-or-gpt6-luna';
         const guestDefault =
+          catalog.models.find((m) => m.id === preferredId && isChatCapableModel(m))?.id ||
+          catalog.models.find((m) => m.id === 'mdl-or-gpt6-luna' && isChatCapableModel(m))?.id ||
           catalog.models.find((m) => isChatCapableModel(m))?.id ||
           catalog.models[0]?.id ||
-          'mdl-or-free-router';
+          'mdl-or-gpt6-luna';
         setSelectedModelId(guestDefault);
       }
     } catch {
@@ -342,7 +376,7 @@ export function UserWorkspace({
         .then((quota) => setGuestQuota(quota))
         .catch(() => {});
     } else {
-      setSelectedModelId(userDefaultModelId || 'mdl-or-free-router');
+      setSelectedModelId(userDefaultModelId || 'mdl-or-gpt6-luna');
       // Clear ephemeral guest messages so authenticated chats start a fresh persisted conversation
       setMessages((prev) => (prev.some((m) => m.conversationId === 'guest') ? [] : prev));
     }
@@ -749,10 +783,10 @@ export function UserWorkspace({
           className="flex-1 min-h-[40px] flex items-center gap-2.5 text-[14.5px] font-medium text-[#0D0D0D] dark:text-white hover:opacity-80 transition-opacity text-left"
         >
           <img
-            src="/pwa-192x192.png"
+            src="/sostaai-mark.png"
             alt={siteName}
             referrerPolicy="no-referrer"
-            className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+            className="w-7 h-7 object-contain shrink-0"
           />
           <span>New chat</span>
         </button>
@@ -850,10 +884,12 @@ export function UserWorkspace({
             className="inline-flex items-center gap-2 font-display text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[#0D0D0D] dark:text-white truncate hover:opacity-80 transition-opacity"
           >
             <img
-              src="/pwa-192x192.png"
+              src="/sostaai-mark.png"
               alt={siteName}
+              width={28}
+              height={28}
               referrerPolicy="no-referrer"
-              className="w-6 h-6 rounded-[20%] object-cover shrink-0"
+              className="w-7 h-7 rounded-[20%] object-contain shrink-0"
             />
             <span className="truncate">{siteName}</span>
           </button>
@@ -885,25 +921,34 @@ export function UserWorkspace({
       </div>
 
       {/* Expandable Search Input */}
-      {searchOpen && (
-        <div className="px-3.5 pb-2.5 shrink-0">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <label htmlFor="search-conversations" className="sr-only">
-              Search Conversations
-            </label>
-            <input
-              id="search-conversations"
-              type="search"
-              autoFocus
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search chats..."
-              className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
-            />
-          </div>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {searchOpen && (
+          <motion.div
+            key="sidebar-search-input"
+            variants={expandCollapseVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="px-3.5 pb-2.5 shrink-0"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <label htmlFor="search-conversations" className="sr-only">
+                Search Conversations
+              </label>
+              <input
+                id="search-conversations"
+                type="search"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                className="w-full pl-9 pr-3 py-2 rounded-full text-[16px] sm:text-xs bg-[#F5F5F5] dark:bg-[#242424] border border-[#E5E5E5] dark:border-[#343434] text-[#0D0D0D] dark:text-[#ECECEC] placeholder:text-[#8E8E93] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Scrollable Navigation + Projects + Pinned + Chats */}
       <div
@@ -988,25 +1033,35 @@ export function UserWorkspace({
             </button>
           </div>
 
-          {creatingProject && (
-            <form onSubmit={handleCreateProject} className="px-2 pb-2">
-              <input
-                type="text"
-                autoFocus
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setCreatingProject(false);
-                    setNewProjectName('');
-                  }
-                }}
-                placeholder="Project name..."
-                aria-label="New project name"
-                className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white"
-              />
-            </form>
-          )}
+          <AnimatePresence initial={false}>
+            {creatingProject && (
+              <motion.form
+                key="sidebar-create-project"
+                variants={expandCollapseVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                onSubmit={handleCreateProject}
+                className="px-2 pb-2"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setCreatingProject(false);
+                      setNewProjectName('');
+                    }
+                  }}
+                  placeholder="Project name..."
+                  aria-label="New project name"
+                  className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
+                />
+              </motion.form>
+            )}
+          </AnimatePresence>
 
           {projects.length > 0 ? (
             <div className="space-y-0.5">
@@ -1439,6 +1494,7 @@ export function UserWorkspace({
                   activeProjectName={activeProject?.name ?? null}
                   onNavigateSection={(target) => handleSelectNav(target)}
                   voiceChatEnabled={canUseVoice}
+                  voiceServerAvailable={runtimeConfig?.voiceServerAvailable ?? true}
                   fileUploadEnabled={canUseFiles}
                   imageStudioEnabled={canUseImages}
                   videoStudioEnabled={canUseVideos}
@@ -1453,15 +1509,17 @@ export function UserWorkspace({
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Images')}
               <div className="flex-1 min-h-0">
-                <ImageStudio
-                  user={user}
-                  models={models}
-                  onCreditsUpdated={(bal) =>
-                    user && onUserUpdated({ ...user, creditsBalance: bal })
-                  }
-                  onOpenUpgrade={() => setSection('subscription')}
-                  onOpenAuth={onOpenAuth}
-                />
+                <Suspense fallback={LazyViewFallback}>
+                  <ImageStudio
+                    user={user}
+                    models={models}
+                    onCreditsUpdated={(bal) =>
+                      user && onUserUpdated({ ...user, creditsBalance: bal })
+                    }
+                    onOpenUpgrade={() => setSection('subscription')}
+                    onOpenAuth={onOpenAuth}
+                  />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1470,15 +1528,17 @@ export function UserWorkspace({
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Videos')}
               <div className="flex-1 min-h-0">
-                <VideoStudio
-                  user={user}
-                  models={models}
-                  onCreditsUpdated={(bal) =>
-                    user && onUserUpdated({ ...user, creditsBalance: bal })
-                  }
-                  onOpenUpgrade={() => setSection('subscription')}
-                  onOpenAuth={onOpenAuth}
-                />
+                <Suspense fallback={LazyViewFallback}>
+                  <VideoStudio
+                    user={user}
+                    models={models}
+                    onCreditsUpdated={(bal) =>
+                      user && onUserUpdated({ ...user, creditsBalance: bal })
+                    }
+                    onOpenUpgrade={() => setSection('subscription')}
+                    onOpenAuth={onOpenAuth}
+                  />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1669,19 +1729,22 @@ export function UserWorkspace({
                     <h2 className="font-display text-base font-semibold text-[#0D0D0D] dark:text-white mb-4">
                       Available AI Models ({models.length})
                     </h2>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <motion.div
+                      variants={staggerContainerVariants}
+                      initial="initial"
+                      animate="animate"
+                      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
+                    >
                       {models.map((m) => (
-                        <div
+                        <motion.div
                           key={m.id}
+                          variants={staggerItemVariants}
                           className="zelora-interactive-card rounded-2xl border border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#1B1B1B] hover:border-[#CFCFCF] dark:hover:border-[#4A4A4A] hover:shadow-sm p-5 flex flex-col justify-between gap-4"
                         >
                           <div>
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
                                 {m.providerName}
-                              </span>
-                              <span className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA]">
-                                {m.creditCostBase} cr
                               </span>
                             </div>
                             <h3 className="mt-1.5 font-display text-base font-semibold text-[#0D0D0D] dark:text-white">
@@ -1711,9 +1774,9 @@ export function UserWorkspace({
                               ? 'Open Image Studio'
                               : 'Start chat'}
                           </button>
-                        </div>
+                        </motion.div>
                       ))}
-                    </div>
+                    </motion.div>
                   </div>
                 </div>
               </div>
@@ -1724,7 +1787,9 @@ export function UserWorkspace({
             <div className="flex-1 min-h-0 flex flex-col">
               {secondaryHeader('Usage & Credits')}
               <div className="flex-1 min-h-0">
-                <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
+                <Suspense fallback={LazyViewFallback}>
+                  <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1734,11 +1799,13 @@ export function UserWorkspace({
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader(section === 'billing' ? 'Billing History' : 'Plans & Subscription')}
                 <div className="flex-1 min-h-0">
-                  <SubscriptionBillingView
-                    mode={section}
-                    user={user}
-                    onUserUpdated={onUserUpdated}
-                  />
+                  <Suspense fallback={LazyViewFallback}>
+                    <SubscriptionBillingView
+                      mode={section}
+                      user={user}
+                      onUserUpdated={onUserUpdated}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (() => {
@@ -1801,7 +1868,12 @@ export function UserWorkspace({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                    <motion.div
+                      variants={staggerContainerVariants}
+                      initial="initial"
+                      animate="animate"
+                      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"
+                    >
                       {publicPlans.map((plan) => {
                         const pricing = calculatePlanEffectivePricing(plan, activePromo);
                         const effectiveCycleUsd =
@@ -1826,12 +1898,13 @@ export function UserWorkspace({
                             : 0;
 
                         return (
-                        <div
+                        <motion.div
                           key={plan.id}
-                          className={`rounded-3xl border p-6 flex flex-col justify-between ${
+                          variants={staggerItemVariants}
+                          className={`zelora-interactive-card rounded-3xl border p-6 flex flex-col justify-between ${
                             plan.slug === 'pro'
-                              ? 'border-[#0D0D0D] dark:border-white bg-[#FAFAFA] dark:bg-[#1A1A1A]'
-                              : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121]'
+                              ? 'border-[#0D0D0D] dark:border-white bg-[#FAFAFA] dark:bg-[#1A1A1A] hover:shadow-md'
+                              : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121] hover:shadow-sm'
                           }`}
                         >
                           <div>
@@ -1895,10 +1968,10 @@ export function UserWorkspace({
                           >
                             {plan.monthlyPriceUsd === 0 ? 'Start for free' : `Choose ${plan.name}`}
                           </button>
-                        </div>
+                        </motion.div>
                         );
                       })}
-                    </div>
+                    </motion.div>
                   </div>
                 </div>
               </div>
@@ -1910,16 +1983,18 @@ export function UserWorkspace({
               <div className="flex-1 min-h-0 flex flex-col">
                 {secondaryHeader(section === 'profile' ? 'Profile' : 'Settings')}
                 <div className="flex-1 min-h-0">
-                  <SettingsProfileView
-                    tab={section}
-                    user={user}
-                    models={models}
-                    theme={theme}
-                    onToggleTheme={onToggleTheme}
-                    onUserUpdated={onUserUpdated}
-                    onAccountDeleted={onLogout}
-                    onOpenLegal={onOpenLegal}
-                  />
+                  <Suspense fallback={LazyViewFallback}>
+                    <SettingsProfileView
+                      tab={section}
+                      user={user}
+                      models={models}
+                      theme={theme}
+                      onToggleTheme={onToggleTheme}
+                      onUserUpdated={onUserUpdated}
+                      onAccountDeleted={onLogout}
+                      onOpenLegal={onOpenLegal}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (

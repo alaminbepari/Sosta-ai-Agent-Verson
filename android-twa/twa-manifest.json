@@ -1,5 +1,5 @@
 {
-  "packageId": "com.zelora.ai",
+  "packageId": "com.sostaai.app",
   "host": "ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app",
   "name": "SostaAI",
   "launcherName": "SostaAI",
@@ -18,8 +18,8 @@
   "monochromeIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png",
   "splashScreenFadeOutDuration": 280,
   "signingKey": {
-    "path": "./zelora-release.keystore",
-    "alias": "zelora-upload"
+    "path": "./sostaai-release.keystore",
+    "alias": "sostaai-upload"
   },
   "appVersionName": "1.0.0",
   "appVersionCode": 1,

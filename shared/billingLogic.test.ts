@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ADMIN_PORTAL_PATH,
+  CREDITS_PER_USD,
   GUEST_FREE_CHAT_LIMIT,
+  MEDIA_RETAIL_MULTIPLIER,
+  calculateOpenRouterCredits,
   calculatePlanEffectivePricing,
   calculateRequestCredits,
   canAccessModel,
@@ -12,9 +15,11 @@ import {
   estimateTokenCount,
   evaluateGuestChatQuota,
   extractOpenRouterImageUrl,
+  formatPostOutputUsageLabel,
   formatUsdPrice,
   getImageModelCapabilities,
   getNextCycleDate,
+  getRetailMultiplierForMargin,
   isAdminPortalPath,
   isAllowedProviderBaseUrl,
   isChatCapableModel,
@@ -28,6 +33,8 @@ import {
   parsePromoCampaign,
   resolveEffectiveOpenRouterMaxTokens,
   shouldResetBillingCycle,
+  shouldUseOpenRouterCacheControl,
+  trimConversationHistoryForCost,
   validateAttachmentLimits,
   validateCreditBalance,
   validatePhoneInput,
@@ -69,6 +76,125 @@ test('estimateProviderCostUsd computes accurate 6-decimal provider API cost', ()
     outputTokens: 2000,
   });
   assert.equal(cost, 0.0035);
+});
+
+test('calculateOpenRouterCredits applies 60% profit margin directly on real OpenRouter USD cost', () => {
+  assert.equal(CREDITS_PER_USD, 500_000);
+  assert.equal(getRetailMultiplierForMargin(60), 2.5);
+  assert.equal(getRetailMultiplierForMargin(50), 2);
+
+  // GPT-6 Luna ($0.10/1M in, $0.50/1M out) for 1000 in + 1000 out -> $0.0006 provider cost
+  // At 60% margin (2.5x) -> $0.0015 retail -> 750 credits (500,000 cr = $1.00)
+  const tokenBased = calculateOpenRouterCredits({
+    providerInputCostPer1m: 0.1,
+    providerOutputCostPer1m: 0.5,
+    inputTokens: 1000,
+    outputTokens: 1000,
+    profitMarginPercent: 60,
+  });
+  assert.equal(tokenBased.providerCostUsd, 0.0006);
+  assert.equal(tokenBased.retailUsd, 0.0015);
+  assert.equal(tokenBased.profitUsd, 0.0009);
+  assert.equal(tokenBased.creditsUsed, 750);
+
+  // Live OpenRouter usage.cost takes precedence over estimated token cost
+  const liveCost = calculateOpenRouterCredits({
+    actualCostUsd: 0.04,
+    providerInputCostPer1m: 1,
+    providerOutputCostPer1m: 5,
+    inputTokens: 100,
+    outputTokens: 100,
+    profitMarginPercent: 60,
+  });
+  assert.equal(liveCost.providerCostUsd, 0.04);
+  assert.equal(liveCost.retailUsd, 0.1);
+  assert.equal(liveCost.creditsUsed, 50_000);
+
+  // Image & Video media generation uses exact 1.5x retail multiplier over OpenRouter USD cost
+  assert.equal(MEDIA_RETAIL_MULTIPLIER, 1.5);
+  const mediaCost = calculateOpenRouterCredits({
+    actualCostUsd: 0.04,
+    providerInputCostPer1m: 0,
+    providerOutputCostPer1m: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
+  });
+  assert.equal(mediaCost.retailMultiplier, 1.5);
+  assert.equal(mediaCost.providerCostUsd, 0.04);
+  assert.equal(mediaCost.retailUsd, 0.06);
+  assert.equal(mediaCost.profitUsd, 0.02);
+  assert.equal(mediaCost.creditsUsed, 30_000);
+});
+
+test('shouldUseOpenRouterCacheControl enables prompt caching only for Anthropic and Google OpenRouter models', () => {
+  assert.equal(shouldUseOpenRouterCacheControl('anthropic/claude-sonnet-4.5'), true);
+  assert.equal(shouldUseOpenRouterCacheControl('google/gemini-2.5-flash'), true);
+  assert.equal(shouldUseOpenRouterCacheControl('openai/gpt-4o-mini'), false);
+  assert.equal(shouldUseOpenRouterCacheControl('x-ai/grok-4'), false);
+  assert.equal(shouldUseOpenRouterCacheControl(''), false);
+});
+
+test('trimConversationHistoryForCost caps history length, condenses older turns, and preserves latest messages intact', () => {
+  const longOldText = 'A'.repeat(2500);
+  const longRecentText = 'B'.repeat(2500);
+  const longFileText = 'F'.repeat(3000);
+
+  const rawHistory = Array.from({ length: 12 }, (_, idx) => ({
+    role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: idx < 10 ? `${idx}:${longOldText}` : `${idx}:${longRecentText}`,
+    attachments:
+      idx === 5
+        ? [
+            { kind: 'image', name: 'old.png', dataBase64: 'AAAA' },
+            { kind: 'text', name: 'notes.txt', textContent: longFileText },
+          ]
+        : idx === 11
+          ? [{ kind: 'image', name: 'fresh.png', dataBase64: 'BBBB' }]
+          : [],
+  }));
+
+  const trimmed = trimConversationHistoryForCost(rawHistory, {
+    maxMessages: 8,
+    maxOlderMessageChars: 1200,
+    maxOlderAttachmentChars: 1500,
+    preserveRecentCount: 2,
+  });
+
+  // Kept only last 8 messages (indices 4..11)
+  assert.equal(trimmed.length, 8);
+  assert.equal(trimmed[0].content.startsWith('4:'), true);
+
+  // Older messages (indices 4..9 -> trimmed[0..5]) condensed
+  assert.equal(trimmed[0].content.includes('[earlier context condensed]'), true);
+  assert.equal(trimmed[0].content.length < 1300, true);
+
+  // Older message at original idx 5 (trimmed[1]) dropped old image and truncated long text file
+  assert.equal(trimmed[1].attachments?.length, 1);
+  assert.equal(trimmed[1].attachments?.[0].kind, 'text');
+  assert.equal(trimmed[1].attachments?.[0].textContent?.includes('[file excerpt truncated]'), true);
+
+  // Most recent 2 messages (trimmed[6], trimmed[7]) preserved verbatim including fresh image
+  assert.equal(trimmed[6].content, `10:${longRecentText}`);
+  assert.equal(trimmed[7].content, `11:${longRecentText}`);
+  assert.equal(trimmed[7].attachments?.length, 1);
+  assert.equal(trimmed[7].attachments?.[0].kind, 'image');
+});
+
+test('formatPostOutputUsageLabel renders token-only metadata and hides credits', () => {
+  assert.equal(formatPostOutputUsageLabel({ creditsUsed: 0, inputTokens: 0, outputTokens: 0 }), null);
+  const chatUsage = formatPostOutputUsageLabel({
+    creditsUsed: 750,
+    inputTokens: 420,
+    outputTokens: 820,
+  });
+  assert.equal(chatUsage?.compact, '1.2k tok');
+  assert.equal(chatUsage?.compact.includes('cr'), false);
+  assert.equal(chatUsage?.tooltip.includes('cr'), false);
+  assert.match(chatUsage?.tooltip || '', /1,240/);
+
+  // Credits-only without token counts stays hidden
+  assert.equal(formatPostOutputUsageLabel({ creditsUsed: 1500 }), null);
 });
 
 test('canAccessModel enforces model active status, plan status, and tier/allowlist', () => {
@@ -330,6 +456,17 @@ test('parseFriendlyProviderError hides private OpenRouter key URLs on 402 credit
   assert.equal(friendly.includes('secretkeyhash123'), false);
   assert.equal(friendly.includes('openrouter.ai/workspaces'), false);
   assert.equal(friendly.toLowerCase().includes('openrouter'), true);
+});
+
+test('parseFriendlyProviderError translates OpenRouter 401 User not found into clear API key guidance', () => {
+  const err401 = JSON.stringify({
+    error: {
+      message: 'User not found.',
+      code: 401,
+    },
+  });
+  const friendly = parseFriendlyProviderError(err401, 'chat');
+  assert.equal(friendly, 'OpenRouter API key is invalid, revoked, or expired (401). Please update OPENROUTER_API_KEY in Settings → Secrets with an active key from openrouter.ai/keys, or switch to a Gemini model.');
 });
 
 test('isPremiumSubscription identifies paid plans and excludes guests and free plans', () => {

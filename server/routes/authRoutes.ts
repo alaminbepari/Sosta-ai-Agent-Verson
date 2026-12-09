@@ -42,7 +42,7 @@ import {
   verifyTotpCode,
 } from '../adminSecurity';
 
-const OWNER_ADMIN_EMAIL = 'shuvoniloy7@gmail.com';
+const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
 
 export const authRouter = Router();
 
@@ -58,12 +58,25 @@ const adminAuthRateLimit = createRateLimiter({
   keyPrefix: 'admin-auth',
 });
 
+function resolveDefaultFreeCredits(
+  rawSetting: string | undefined,
+  planMonthlyCredits: number | undefined
+): number {
+  if (rawSetting !== undefined && rawSetting.trim() !== '') {
+    const parsed = Number(rawSetting);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return planMonthlyCredits ?? 100_000;
+}
+
 export function loadUserProfile(userId: string): UserProfile | null {
   refreshUserBillingCycleIfDue(userId);
   const row = db
     .prepare(
       `SELECT u.id, u.email, u.name, u.role, u.status, u.credits_balance, u.plan_id,
-              u.billing_cycle, u.cycle_renews_at, u.default_model_id, u.created_at,
+              u.billing_cycle, u.cycle_renews_at, u.default_model_id, u.has_password, u.created_at,
               p.name as plan_name, p.slug as plan_slug, p.monthly_credits as plan_monthly_credits
        FROM users u
        JOIN subscription_plans p ON p.id = u.plan_id
@@ -81,6 +94,7 @@ export function loadUserProfile(userId: string): UserProfile | null {
         billing_cycle: 'monthly' | 'yearly';
         cycle_renews_at: string;
         default_model_id: string;
+        has_password: number;
         created_at: string;
         plan_name: string;
         plan_slug: string;
@@ -103,6 +117,7 @@ export function loadUserProfile(userId: string): UserProfile | null {
     billingCycle: row.billing_cycle,
     cycleRenewsAt: row.cycle_renews_at,
     defaultModelId: row.default_model_id,
+    hasPassword: row.has_password !== 0,
     createdAt: row.created_at,
     ...(row.role === 'admin' ? { adminPortalPath: getActiveAdminPortalPath() } : {}),
   };
@@ -358,7 +373,7 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
   const planId = targetPlan?.id ?? 'plan-free';
   const defaultCredits = isOwnerAdmin
     ? targetPlan?.monthly_credits ?? 9000
-    : Number(settings.defaultFreeCredits) || targetPlan?.monthly_credits || 250;
+    : resolveDefaultFreeCredits(settings.defaultFreeCredits, targetPlan?.monthly_credits);
 
   const userId = 'usr-' + crypto.randomUUID();
   const displayName =
@@ -369,14 +384,14 @@ authRouter.post('/firebase', authRateLimit, async (req, res) => {
   const nextRenewal = getNextCycleDate('monthly');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
       INSERT INTO users (
         id, email, name, password_hash, role, status, credits_balance, plan_id,
-        billing_cycle, cycle_renews_at, default_model_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 'monthly', ?, ?, ?, ?)
+        billing_cycle, cycle_renews_at, default_model_id, has_password, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 'monthly', ?, ?, 0, ?, ?)
     `).run(
       userId,
       normalizedEmail,
@@ -602,7 +617,7 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
   const planId = targetPlan?.id ?? 'plan-free';
   const defaultCredits = isOwnerAdmin
     ? targetPlan?.monthly_credits ?? 9000
-    : Number(settings.defaultFreeCredits) || targetPlan?.monthly_credits || 250;
+    : resolveDefaultFreeCredits(settings.defaultFreeCredits, targetPlan?.monthly_credits);
 
   const userId = 'usr-' + crypto.randomUUID();
   const nowIso = new Date().toISOString();
@@ -610,21 +625,21 @@ authRouter.post('/otp/verify', authRateLimit, (req, res) => {
   const emailValue =
     parsed.data.channel === 'email'
       ? normalizedTarget
-      : `phone_${normalizedTarget.replace(/\D/g, '')}@phone.zelora.local`;
+      : `phone_${normalizedTarget.replace(/\D/g, '')}@phone.sostaai.local`;
   const phoneValue = parsed.data.channel === 'phone' ? normalizedTarget : null;
   const fallbackName =
     parsed.data.name?.trim() ||
     (parsed.data.channel === 'email' ? normalizedTarget.split('@')[0] : 'SostaAI User');
   const randomPassword = crypto.randomBytes(32).toString('hex');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
       INSERT INTO users (
         id, email, phone, name, password_hash, role, status, credits_balance, plan_id,
-        billing_cycle, cycle_renews_at, default_model_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 'monthly', ?, ?, ?, ?)
+        billing_cycle, cycle_renews_at, default_model_id, has_password, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 'monthly', ?, ?, 0, ?, ?)
     `).run(
       userId,
       emailValue,
@@ -779,7 +794,7 @@ authRouter.post('/claim-admin', adminAuthRateLimit, (req, res) => {
       | undefined;
     if (existing) {
       if (isOwnerClaim) {
-        db.prepare("UPDATE users SET name = ?, password_hash = ?, role = 'admin', updated_at = ? WHERE id = ?").run(
+        db.prepare("UPDATE users SET name = ?, password_hash = ?, has_password = 1, role = 'admin', updated_at = ? WHERE id = ?").run(
           name.trim(),
           hashPassword(password),
           new Date().toISOString(),
@@ -804,7 +819,7 @@ authRouter.post('/claim-admin', adminAuthRateLimit, (req, res) => {
       INSERT INTO users (
         id, email, name, password_hash, role, status, credits_balance, plan_id,
         billing_cycle, cycle_renews_at, default_model_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-or-free-router', ?, ?)
+      ) VALUES (?, ?, ?, ?, 'admin', 'active', ?, ?, 'monthly', ?, 'mdl-or-gpt6-luna', ?, ?)
     `).run(userId, normalizedEmail, name.trim(), hashPassword(password), initialCredits, planId, nextRenewal, nowIso, nowIso);
 
     db.prepare(`
@@ -886,13 +901,13 @@ authRouter.post('/register', authRateLimit, (req, res) => {
     .prepare("SELECT id, monthly_credits FROM subscription_plans WHERE slug = 'free' LIMIT 1")
     .get() as { id: string; monthly_credits: number } | undefined;
   const planId = freePlan?.id ?? 'plan-free';
-  const defaultCredits = Number(settings.defaultFreeCredits) || freePlan?.monthly_credits || 250;
+  const defaultCredits = resolveDefaultFreeCredits(settings.defaultFreeCredits, freePlan?.monthly_credits);
 
   const userId = 'usr-' + crypto.randomUUID();
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
 
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1176,13 +1191,13 @@ authRouter.post('/phone-register', authRateLimit, (req, res) => {
     .prepare("SELECT id, monthly_credits FROM subscription_plans WHERE slug = 'free' LIMIT 1")
     .get() as { id: string; monthly_credits: number } | undefined;
   const planId = freePlan?.id ?? 'plan-free';
-  const defaultCredits = Number(settings.defaultFreeCredits) || freePlan?.monthly_credits || 250;
+  const defaultCredits = resolveDefaultFreeCredits(settings.defaultFreeCredits, freePlan?.monthly_credits);
 
   const userId = 'usr-' + crypto.randomUUID();
   const nowIso = new Date().toISOString();
   const nextRenewal = getNextCycleDate('monthly');
-  const syntheticEmail = `phone_${phoneCheck.normalized.replace(/\D/g, '')}@phone.zelora.local`;
-  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-free-router';
+  const syntheticEmail = `phone_${phoneCheck.normalized.replace(/\D/g, '')}@phone.sostaai.local`;
+  const defaultModelId = getRuntimeConfig().defaultNewUserModelId || 'mdl-or-gpt6-luna';
 
   const tx = db.transaction(() => {
     db.prepare(`
@@ -1394,7 +1409,7 @@ authRouter.patch('/profile', requireAuth, (req, res) => {
 });
 
 const changePasswordSchema = z.object({
-  currentPassword: z.string().min(1),
+  currentPassword: z.string().optional(),
   newPassword: z.string().min(8).max(128),
 });
 
@@ -1406,20 +1421,27 @@ authRouter.post('/change-password', requireAuth, (req, res) => {
   }
 
   const row = db
-    .prepare('SELECT password_hash FROM users WHERE id = ?')
-    .get(req.authUser!.id) as { password_hash: string } | undefined;
+    .prepare('SELECT password_hash, has_password FROM users WHERE id = ?')
+    .get(req.authUser!.id) as { password_hash: string; has_password: number } | undefined;
 
-  if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
-    res.status(401).json({ error: 'Current password is incorrect.' });
+  if (!row) {
+    res.status(404).json({ error: 'Account not found.' });
     return;
   }
 
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+  if (row.has_password !== 0) {
+    if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+  }
+
+  db.prepare('UPDATE users SET password_hash = ?, has_password = 1, updated_at = ? WHERE id = ?').run(
     hashPassword(parsed.data.newPassword),
     new Date().toISOString(),
     req.authUser!.id
   );
-  res.json({ ok: true });
+  res.json({ ok: true, user: loadUserProfile(req.authUser!.id) });
 });
 
 const setAdminPasswordSchema = z.object({
@@ -1443,7 +1465,7 @@ authRouter.post('/set-admin-password', requireAuth, (req, res) => {
     res.status(400).json({ error: pwCheck.error });
     return;
   }
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE users SET password_hash = ?, has_password = 1, updated_at = ? WHERE id = ?').run(
     hashPassword(parsed.data.newPassword),
     new Date().toISOString(),
     req.authUser!.id
@@ -1599,7 +1621,7 @@ authRouter.post('/password-reset/confirm', authRateLimit, (req, res) => {
     return;
   }
 
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE users SET password_hash = ?, has_password = 1, updated_at = ? WHERE id = ?').run(
     hashPassword(parsed.data.newPassword),
     new Date().toISOString(),
     userRow.id

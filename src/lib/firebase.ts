@@ -13,15 +13,20 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { isBrowserOffline, isFirestoreOfflineError } from './firestoreErrorUtils';
+import {
+  classifyFirestoreConfigProbeStatus,
+  isBrowserOffline,
+  isFirestoreOfflineError,
+  type FirestoreConfigProbeResult,
+} from './firestoreErrorUtils';
 
 const app = initializeApp(firebaseConfig);
 
 function initFirestoreClient(): Firestore {
-  // Force HTTP long-polling so mobile carrier proxies, NATs, and embedded iframes
-  // do not silently buffer WebChannel streams until the 10-second offline timeout.
+  // Let Firestore 13 use native HTTP/2 Fetch streams when available and
+  // auto-detect long-polling only when a carrier proxy or iframe buffers streams.
   const transportSettings = {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
     experimentalLongPollingOptions: { timeoutSeconds: 20 },
   };
   try {
@@ -108,12 +113,42 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+async function probeFirestoreRestEndpoint(): Promise<FirestoreConfigProbeResult> {
+  if (typeof fetch !== 'function' || isBrowserOffline()) {
+    return 'transient';
+  }
+  const projectId = firebaseConfig.projectId?.trim();
+  const databaseId = firebaseConfig.firestoreDatabaseId?.trim() || '(default)';
+  const apiKey = firebaseConfig.apiKey?.trim();
+  if (!projectId || !apiKey || projectId === 'remixed-project-id') {
+    return 'invalid-config';
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 5000) : null;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/appConfig/settings?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    return classifyFirestoreConfigProbeStatus(res.status);
+  } catch {
+    return 'transient';
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 let connectionVerified = false;
+let connectionCheckInFlight = false;
 
 async function testConnection() {
-  if (connectionVerified || isBrowserOffline()) {
+  if (connectionVerified || connectionCheckInFlight || isBrowserOffline()) {
     return;
   }
+  connectionCheckInFlight = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     connectionVerified = true;
@@ -123,23 +158,31 @@ async function testConnection() {
       connectionVerified = true;
       return;
     }
-    // Retry once after a short delay to tolerate brief mobile network handoffs.
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    if (isBrowserOffline()) {
+
+    // Distinguish an actual Firebase project/database misconfiguration from a
+    // transient mobile/iframe WebChannel hiccup via a fast HTTPS REST probe.
+    const probeResult = await probeFirestoreRestEndpoint();
+    if (probeResult === 'invalid-config') {
+      console.error('Please check your Firebase configuration.');
       return;
     }
-    try {
-      await getDocFromServer(doc(db, 'test', 'connection'));
-      connectionVerified = true;
-    } catch (retryError) {
-      if (!isFirestoreOfflineError(retryError)) {
+
+    if (probeResult === 'valid') {
+      // Config is valid and backend is reachable; recycle the Firestore network
+      // connection cleanly so any stalled WebChannel stream recovers automatically.
+      try {
+        await disableNetwork(db);
+        await enableNetwork(db);
+        await getDocFromServer(doc(db, 'test', 'connection'));
         connectionVerified = true;
-        return;
-      }
-      if (retryError instanceof Error && retryError.message.includes('the client is offline')) {
-        console.error('Please check your Firebase configuration.');
+      } catch (retryError) {
+        if (!isFirestoreOfflineError(retryError)) {
+          connectionVerified = true;
+        }
       }
     }
+  } finally {
+    connectionCheckInFlight = false;
   }
 }
 

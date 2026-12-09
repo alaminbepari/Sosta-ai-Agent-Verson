@@ -25,6 +25,203 @@ export function calculateRequestCredits(params: {
   return Math.max(1, Math.ceil(total));
 }
 
+export const CREDITS_PER_USD = 500_000;
+export const DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT = 60;
+export const MEDIA_RETAIL_MULTIPLIER = 1.5;
+
+export function clampProfitMarginPercent(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT;
+  return Math.max(0, Math.min(85, Math.round(num * 10) / 10));
+}
+
+/**
+ * Converts a target gross profit margin percentage (e.g. 60% -> 2.5x)
+ * into a retail price multiplier over the underlying OpenRouter USD cost.
+ * At 60% margin: user pays $10.00 -> OpenRouter API cost is $4.00 -> owner keeps $6.00 (60%).
+ */
+export function getRetailMultiplierForMargin(profitMarginPercent: number): number {
+  const safeMargin = clampProfitMarginPercent(profitMarginPercent);
+  return Number((1 / (1 - safeMargin / 100)).toFixed(4));
+}
+
+/**
+ * Calculates user credits directly from real OpenRouter USD cost + owner profit margin.
+ * 500,000 credits = $1.00 retail value (1 credit = $0.000002).
+ */
+export function calculateOpenRouterCredits(params: {
+  actualCostUsd?: number | null;
+  providerInputCostPer1m: number;
+  providerOutputCostPer1m: number;
+  inputTokens: number;
+  outputTokens: number;
+  profitMarginPercent?: number;
+  retailMultiplierOverride?: number;
+  fallbackUnitCostUsd?: number;
+}): {
+  providerCostUsd: number;
+  retailUsd: number;
+  profitUsd: number;
+  creditsUsed: number;
+  retailMultiplier: number;
+} {
+  const tokenCostUsd = estimateProviderCostUsd({
+    providerInputCostPer1m: params.providerInputCostPer1m,
+    providerOutputCostPer1m: params.providerOutputCostPer1m,
+    inputTokens: params.inputTokens,
+    outputTokens: params.outputTokens,
+  });
+
+  const explicitActual =
+    typeof params.actualCostUsd === 'number' &&
+    Number.isFinite(params.actualCostUsd) &&
+    params.actualCostUsd > 0
+      ? Number(params.actualCostUsd.toFixed(6))
+      : null;
+
+  const fallbackUnit =
+    typeof params.fallbackUnitCostUsd === 'number' &&
+    Number.isFinite(params.fallbackUnitCostUsd) &&
+    params.fallbackUnitCostUsd > 0
+      ? Number(params.fallbackUnitCostUsd.toFixed(6))
+      : 0;
+
+  const providerCostUsd = explicitActual ?? (tokenCostUsd > 0 ? tokenCostUsd : fallbackUnit);
+  const retailMultiplier =
+    typeof params.retailMultiplierOverride === 'number' &&
+    Number.isFinite(params.retailMultiplierOverride) &&
+    params.retailMultiplierOverride >= 1
+      ? Number(params.retailMultiplierOverride.toFixed(4))
+      : getRetailMultiplierForMargin(
+          params.profitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
+        );
+  const retailUsd = Number((providerCostUsd * retailMultiplier).toFixed(6));
+  const profitUsd = Number(Math.max(0, retailUsd - providerCostUsd).toFixed(6));
+  const creditsUsed = Math.max(1, Math.ceil(retailUsd * CREDITS_PER_USD));
+
+  return {
+    providerCostUsd,
+    retailUsd,
+    profitUsd,
+    creditsUsed,
+    retailMultiplier,
+  };
+}
+
+/**
+ * Returns true when an OpenRouter model supports explicit ephemeral prompt cache_control breakpoints
+ * (Anthropic Claude & Google Gemini families save up to 75%-90% on cached input prompt tokens).
+ */
+export function shouldUseOpenRouterCacheControl(modelKey: string): boolean {
+  const normalized = (modelKey || '').trim().toLowerCase();
+  return normalized.startsWith('anthropic/') || normalized.startsWith('google/');
+}
+
+export interface TrimmableMessageAttachment {
+  kind: string;
+  name: string;
+  textContent?: string;
+  dataBase64?: string;
+}
+
+export interface TrimmableHistoryMessage<
+  TAttachment extends TrimmableMessageAttachment = TrimmableMessageAttachment,
+> {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  attachments?: TAttachment[];
+}
+
+/**
+ * Trims conversation history to prevent quadratic input-token bloat on multi-turn chats:
+ * - Caps sliding window to the most recent `maxMessages` (default 8)
+ * - Leaves the most recent `preserveRecentCount` (default 2) messages & attachments completely intact
+ * - Condenses older long messages and older text attachments, and strips older inline base64 images
+ */
+export function trimConversationHistoryForCost<
+  TAttachment extends TrimmableMessageAttachment,
+  TMessage extends TrimmableHistoryMessage<TAttachment>,
+>(
+  messages: TMessage[],
+  options?: {
+    maxMessages?: number;
+    maxOlderMessageChars?: number;
+    maxOlderAttachmentChars?: number;
+    preserveRecentCount?: number;
+  }
+): TMessage[] {
+  const maxMessages = Math.max(1, Math.floor(options?.maxMessages ?? 8));
+  const maxOlderMessageChars = Math.max(200, Math.floor(options?.maxOlderMessageChars ?? 1200));
+  const maxOlderAttachmentChars = Math.max(200, Math.floor(options?.maxOlderAttachmentChars ?? 1500));
+  const preserveRecentCount = Math.max(1, Math.floor(options?.preserveRecentCount ?? 2));
+
+  const windowed = messages.slice(-maxMessages);
+  const recentStartIndex = Math.max(0, windowed.length - preserveRecentCount);
+
+  return windowed.map((msg, idx) => {
+    if (idx >= recentStartIndex) {
+      return msg;
+    }
+
+    let content = msg.content;
+    if (content.length > maxOlderMessageChars) {
+      const headChars = Math.floor(maxOlderMessageChars * 0.7);
+      const tailChars = Math.max(80, maxOlderMessageChars - headChars);
+      content = `${content.slice(0, headChars).trimEnd()}\n... [earlier context condensed] ...\n${content
+        .slice(-tailChars)
+        .trimStart()}`;
+    }
+
+    const attachments = msg.attachments
+      ? msg.attachments
+          .filter((a) => a.kind !== 'image')
+          .map((a) => {
+            if (a.kind === 'text' && a.textContent && a.textContent.length > maxOlderAttachmentChars) {
+              return {
+                ...a,
+                textContent: `${a.textContent.slice(0, maxOlderAttachmentChars).trimEnd()}\n... [file excerpt truncated]`,
+              };
+            }
+            return a;
+          })
+      : msg.attachments;
+
+    return {
+      ...msg,
+      content,
+      ...(msg.attachments !== undefined ? { attachments } : {}),
+    };
+  });
+}
+
+export function formatCompactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1_000_000) {
+    return `${Number((safe / 1_000_000).toFixed(1))}M`;
+  }
+  if (safe >= 1_000) {
+    return `${Number((safe / 1_000).toFixed(1))}k`;
+  }
+  return safe.toLocaleString();
+}
+
+export function formatPostOutputUsageLabel(params: {
+  creditsUsed?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}): { compact: string; tooltip: string } | null {
+  const inTok = Math.max(0, Math.round(Number(params.inputTokens) || 0));
+  const outTok = Math.max(0, Math.round(Number(params.outputTokens) || 0));
+  const totalTok = inTok + outTok;
+
+  if (totalTok <= 0) return null;
+
+  return {
+    compact: `${formatCompactTokenCount(totalTok)} tok`,
+    tooltip: `Tokens: ${totalTok.toLocaleString()} (${inTok.toLocaleString()} in / ${outTok.toLocaleString()} out)`,
+  };
+}
+
 export function estimateProviderCostUsd(params: {
   providerInputCostPer1m: number;
   providerOutputCostPer1m: number;
@@ -302,7 +499,11 @@ export interface ImageModelCapabilities {
 }
 
 export function getImageModelCapabilities(modelKey: string): ImageModelCapabilities {
-  if (modelKey === 'gemini-nano-banana-2.1' || modelKey === 'google/gemini-nano-banana-2.1') {
+  if (
+    modelKey === 'gemini-nano-banana-2.1' ||
+    modelKey === 'google/gemini-nano-banana-2.1' ||
+    modelKey === 'google/gemini-3.1-flash-image'
+  ) {
     return {
       aspectRatios: EXTENDED_IMAGE_ASPECT_RATIOS,
       supportsImageSize: true,
@@ -486,13 +687,20 @@ export function parseOpenRouterAffordableTokens(rawInput: unknown): number | nul
 export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 'image' | 'video' = 'chat'): string {
   const raw = rawInput instanceof Error ? rawInput.message : String(rawInput ?? '');
   let extracted = raw;
+  let errorCode: number | undefined;
 
   try {
     const outer = JSON.parse(raw) as { error?: { message?: string; code?: number; status?: string } };
+    if (typeof outer.error?.code === 'number') {
+      errorCode = outer.error.code;
+    }
     const innerMsg = outer.error?.message;
     if (innerMsg) {
       try {
-        const inner = JSON.parse(innerMsg) as { error?: { message?: string } };
+        const inner = JSON.parse(innerMsg) as { error?: { message?: string; code?: number } };
+        if (typeof inner.error?.code === 'number') {
+          errorCode = inner.error.code;
+        }
         extracted = inner.error?.message || innerMsg;
       } catch {
         extracted = innerMsg;
@@ -503,6 +711,21 @@ export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 
   }
 
   const lower = extracted.toLowerCase();
+  if (
+    errorCode === 401 ||
+    lower === 'user not found.' ||
+    lower === 'user not found' ||
+    lower.includes('no auth credentials') ||
+    lower.includes('invalid credentials') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('unauthorized')
+  ) {
+    return 'OpenRouter API key is invalid, revoked, or expired (401). Please update OPENROUTER_API_KEY in Settings → Secrets with an active key from openrouter.ai/keys, or switch to a Gemini model.';
+  }
+
   if (
     lower.includes('requires more credits') ||
     lower.includes('fewer max_tokens') ||
@@ -524,10 +747,6 @@ export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 
       return 'Google Gemini video models require a billing-enabled (Paid) API key. Enable billing on your Google AI Studio API key to generate videos.';
     }
     return 'This Gemini model requires a billing-enabled (Paid) Google API key. Switch to Gemini 4 Hydrogen, enable billing, or use an OpenRouter model.';
-  }
-
-  if (lower.includes('api key not valid') || lower.includes('api_key_invalid')) {
-    return 'The configured API key is invalid. Check your key in Settings > Secrets.';
   }
 
   if (lower.includes('503') || lower.includes('high demand') || lower.includes('unavailable')) {

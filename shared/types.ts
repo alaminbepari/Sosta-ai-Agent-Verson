@@ -1,3 +1,5 @@
+import type { AgentStepEvent } from './agentPipeline';
+
 export type UserRole = 'user' | 'admin';
 export type UserStatus = 'active' | 'suspended';
 export type WorkspaceMode = 'chat' | 'writing' | 'coding' | 'file';
@@ -8,7 +10,18 @@ export type ManualAccountType = 'personal' | 'merchant' | 'agent';
 export type ModelCapability = 'chat' | 'writing' | 'coding' | 'vision' | 'image' | 'video' | 'reasoning';
 export type ImageAspectRatio = '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '1:4' | '1:8' | '4:1' | '8:1';
 export type ImageResolution = '1K' | '2K' | '4K';
-export type ProviderSlug = 'google' | 'openrouter' | 'openai' | 'anthropic' | 'deepseek';
+export type ProviderSlug =
+  | 'google'
+  | 'openrouter'
+  | 'openai'
+  | 'anthropic'
+  | 'deepseek'
+  | 'xai'
+  | 'mistral'
+  | 'groq'
+  | 'together'
+  | 'perplexity'
+  | (string & {});
 
 export interface UserProfile {
   id: string;
@@ -24,6 +37,7 @@ export interface UserProfile {
   billingCycle: BillingCycle;
   cycleRenewsAt: string;
   defaultModelId: string;
+  hasPassword?: boolean;
   createdAt: string;
   adminPortalPath?: string;
 }
@@ -71,6 +85,7 @@ export interface ChatMessage {
   inputTokens: number;
   outputTokens: number;
   creditsCharged: number;
+  agentSteps?: AgentStepEvent[];
   createdAt: string;
 }
 
@@ -107,6 +122,7 @@ export interface AIModelRecord {
   maxOutputTokens: number;
   minPlanTier: number;
   isActive: boolean;
+  assignedFamilyId?: string | null;
   accessibleOnCurrentPlan?: boolean;
 }
 
@@ -241,7 +257,10 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
-  providerFamilyVisibility?: Record<'free' | 'chatgpt' | 'gemini' | 'claude', boolean>;
+  voiceServerAvailable?: boolean;
+  openrouterProfitMarginPercent?: number;
+  smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
+  providerFamilyVisibility?: Record<string, boolean>;
   promoCampaign?: PromoCampaignConfig;
 }
 

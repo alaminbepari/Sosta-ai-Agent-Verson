@@ -4,11 +4,11 @@ import type { Transition, Variants } from 'motion/react';
  * Shared 0.3s smooth motion system across all pages, routes, modals, drawers, and popovers.
  * Animates strictly GPU compositor properties (`opacity`, `transform`) for silky 60fps transitions.
  */
-export const SMOOTH_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+export const SMOOTH_EASE: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
 export const PAGE_TRANSITION_DURATION = 0.3;
 export const OVERLAY_TRANSITION_DURATION = 0.3;
-export const MICRO_TRANSITION_DURATION = 0.2;
+export const MICRO_TRANSITION_DURATION = 0.18;
 
 export const pageTransition: Transition = {
   duration: PAGE_TRANSITION_DURATION,
@@ -144,6 +144,42 @@ export const composerActionVariants: Variants = {
     opacity: 0,
     scale: 0.82,
     transition: { duration: 0.12, ease: SMOOTH_EASE },
+  },
+};
+
+export const expandCollapseVariants: Variants = {
+  initial: { opacity: 0, height: 0, overflow: 'hidden' },
+  animate: {
+    opacity: 1,
+    height: 'auto',
+    overflow: 'hidden',
+    transition: {
+      height: { duration: 0.22, ease: SMOOTH_EASE },
+      opacity: { duration: 0.18, ease: SMOOTH_EASE },
+    },
+  },
+  exit: {
+    opacity: 0,
+    height: 0,
+    overflow: 'hidden',
+    transition: {
+      height: { duration: 0.18, ease: SMOOTH_EASE },
+      opacity: { duration: 0.12, ease: SMOOTH_EASE },
+    },
+  },
+};
+
+export const canvasSplitVariants: Variants = {
+  initial: { opacity: 0, x: 18 },
+  animate: {
+    opacity: 1,
+    x: 0,
+    transition: { duration: 0.24, ease: SMOOTH_EASE },
+  },
+  exit: {
+    opacity: 0,
+    x: 18,
+    transition: { duration: 0.16, ease: SMOOTH_EASE },
   },
 };
 

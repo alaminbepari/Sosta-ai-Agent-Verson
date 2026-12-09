@@ -1,17 +1,27 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { motion } from 'motion/react';
+import {
+  staggerContainerVariants,
+  staggerItemVariants,
+} from '../lib/motionConfig';
 import {
   AlertCircle,
   Check,
   Clock,
   CreditCard,
+  Crown,
   Download,
   ExternalLink,
+  Layers,
   Loader2,
   Moon,
+  ShieldCheck,
   Smartphone,
+  Sparkles,
   Sun,
   Tag,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   Bar,
@@ -362,6 +372,7 @@ export function SubscriptionBillingView({
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>(user.billingCycle);
+  const [displayCurrency, setDisplayCurrency] = useState<'bdt' | 'usd'>('bdt');
   const [selectedGateway, setSelectedGateway] = useState<
     'manual_bkash' | 'manual_nagad' | 'stripe' | 'sslcommerz' | 'bkash'
   >('manual_bkash');
@@ -515,47 +526,123 @@ export function SubscriptionBillingView({
   };
 
   if (loading) {
-    return <div className="p-10 text-sm text-slate-500">Loading billing details...</div>;
+    return (
+      <div className="h-full overflow-y-auto px-4 sm:px-6 py-8">
+        <div className="max-w-6xl mx-auto space-y-6 animate-pulse">
+          <div className="h-16 rounded-2xl bg-slate-200/70 dark:bg-[#141928]" />
+          <div className="h-24 rounded-2xl bg-slate-200/70 dark:bg-[#141928]" />
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
+            {[0, 1, 2, 3].map((idx) => (
+              <div key={idx} className="h-96 rounded-2xl bg-slate-200/70 dark:bg-[#141928]" />
+            ))}
+          </div>
+        </div>
+      </div>
+    );
   }
+
+  const formatCompactCredits = (credits: number) => {
+    if (credits >= 1_000_000) {
+      const m = credits / 1_000_000;
+      return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+    }
+    if (credits >= 1_000) {
+      return `${Math.round(credits / 1_000)}K`;
+    }
+    return String(credits);
+  };
+
+  const bdtRate = manualPayment?.bdtRate ?? 120;
+  const isManualSelected =
+    selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad';
+  const showBdtPrimary = hasManualOption && displayCurrency === 'bdt';
+  const creditPercentRemaining = Math.max(
+    0,
+    Math.min(100, Math.round((user.creditsBalance / Math.max(1, user.planMonthlyCredits)) * 100))
+  );
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 sm:py-8">
-      <div className="max-w-5xl mx-auto space-y-6">
-        <div className="pb-5 border-b border-slate-200 dark:border-[#1B2030] flex flex-wrap items-end justify-between gap-4">
+      <div className="max-w-6xl mx-auto space-y-6">
+        {/* Hero Header & Cycle / Currency Controls */}
+        <div className="pb-5 border-b border-slate-200 dark:border-[#1B2030] flex flex-col lg:flex-row lg:items-end justify-between gap-4">
           <div>
-            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
-              {mode === 'subscription' ? 'My Subscription' : 'Billing History'}
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#4F6BFF]/10 text-[#4F6BFF] text-[11px] font-semibold mb-2">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{mode === 'subscription' ? 'Affordable All-In-One AI Plans' : 'Verified Billing Ledger'}</span>
+            </div>
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
+              {mode === 'subscription' ? 'Upgrade Your AI Workspace' : 'Billing History'}
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               {mode === 'subscription'
-                ? 'Manage your active plan, billing interval, and verified payment gateway.'
+                ? 'Access ChatGPT, Gemini, Claude, Grok, Image & Video Studios at pocket-friendly pricing.'
                 : 'Complete invoice and payment verification audit log.'}
             </p>
           </div>
+
           {mode === 'subscription' && (
-            <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C]">
-              <button
-                type="button"
-                onClick={() => setBillingCycle('monthly')}
-                className={`px-3 py-1 rounded-md text-xs font-medium ${
-                  billingCycle === 'monthly'
-                    ? 'bg-[#4F6BFF] text-white'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Monthly
-              </button>
-              <button
-                type="button"
-                onClick={() => setBillingCycle('yearly')}
-                className={`px-3 py-1 rounded-md text-xs font-medium ${
-                  billingCycle === 'yearly'
-                    ? 'bg-[#4F6BFF] text-white'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Yearly
-              </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {hasManualOption && (
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C]">
+                  <button
+                    type="button"
+                    onClick={() => setDisplayCurrency('bdt')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      displayCurrency === 'bdt'
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    ৳ BDT
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDisplayCurrency('usd')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      displayCurrency === 'usd'
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    $ USD
+                  </button>
+                </div>
+              )}
+
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] shadow-sm">
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('monthly')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    billingCycle === 'monthly'
+                      ? 'bg-[#4F6BFF] text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Monthly
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('yearly')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    billingCycle === 'yearly'
+                      ? 'bg-[#4F6BFF] text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span>Yearly</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                      billingCycle === 'yearly'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    Save 20%
+                  </span>
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -589,24 +676,46 @@ export function SubscriptionBillingView({
 
         {mode === 'subscription' ? (
           <>
-            {/* Active Plan Summary */}
-            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Current Active Plan</p>
-                <p className="mt-1 font-display text-xl font-bold text-slate-950 dark:text-white">
-                  {user.planName} ({user.billingCycle})
-                </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                  {user.creditsBalance.toLocaleString()} / {user.planMonthlyCredits.toLocaleString()} credits · Renews{' '}
-                  {new Date(user.cycleRenewsAt).toLocaleDateString()}
-                  {subscription ? ` · Gateway: ${subscription.gateway}` : ''}
-                </p>
+            {/* Active Plan Summary Strip */}
+            <div className="rounded-2xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 flex flex-col md:flex-row md:items-center justify-between gap-5 shadow-sm">
+              <div className="space-y-2 flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Active Workspace Plan
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    {user.planName} · {user.billingCycle}
+                  </span>
+                  {subscription && (
+                    <span className="text-[11px] font-mono text-slate-400">
+                      via {subscription.gateway}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs font-mono tabular-nums">
+                  <span className="text-slate-900 dark:text-white font-semibold">
+                    {user.creditsBalance.toLocaleString()} / {user.planMonthlyCredits.toLocaleString()} credits left ({creditPercentRemaining}%)
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Renews {new Date(user.cycleRenewsAt).toLocaleDateString()}
+                  </span>
+                </div>
+
+                <div className="h-2 rounded-full bg-slate-100 dark:bg-[#1A2033] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#4F6BFF] to-[#10B981] transition-all duration-300"
+                    style={{ width: `${creditPercentRemaining}%` }}
+                  />
+                </div>
               </div>
+
               {user.planSlug !== 'free' && (
                 <button
                   type="button"
                   onClick={handleCancelSubscription}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171C2C] whitespace-nowrap shrink-0"
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171C2C] whitespace-nowrap shrink-0 transition-colors"
                 >
                   Cancel to Free Plan
                 </button>
@@ -634,7 +743,7 @@ export function SubscriptionBillingView({
                           <span className="font-mono font-semibold">{p.manualMeta?.trxId || '—'}</span>
                         </span>
                         <span className="font-mono tabular-nums">
-                          ৳{(p.manualMeta?.bdtAmount || calculateManualBdtAmount(p.amountUsd, manualPayment?.bdtRate ?? 120)).toLocaleString()} BDT · Awaiting Admin Approval
+                          ৳{(p.manualMeta?.bdtAmount || calculateManualBdtAmount(p.amountUsd, bdtRate)).toLocaleString()} BDT · Awaiting Admin Approval
                         </span>
                       </div>
                     ))}
@@ -642,143 +751,87 @@ export function SubscriptionBillingView({
               </div>
             )}
 
-            {/* Payment Gateway Selector */}
-            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-5 space-y-4">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
-                  <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
-                    Select Payment Method
-                  </h2>
-                </div>
-                {hasManualOption && manualPayment && (
-                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                    1 USD = ৳{manualPayment.bdtRate} BDT
+            {/* Compact Single-Row Payment Method Selector */}
+            <div className="rounded-2xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2 shrink-0">
+                <CreditCard className="w-4 h-4 text-[#4F6BFF]" />
+                <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                  Pay With:
+                </span>
+                {hasManualOption && (
+                  <span className="text-[11px] font-mono text-slate-400">
+                    (1 USD = ৳{bdtRate})
                   </span>
                 )}
               </div>
 
-              {!hasAnyPaymentMethod && (
-                <div className="rounded-lg border border-slate-200 dark:border-[#1E2436] bg-slate-50 dark:bg-[#0D1018] px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
-                  No payment methods are currently enabled. Please check back later or contact support.
-                </div>
-              )}
-
-              {hasManualOption && manualPayment && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {manualPayment.bkashEnabled && (
+              {!hasAnyPaymentMethod ? (
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  No payment methods enabled right now. Contact admin.
+                </span>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasManualOption && manualPayment?.bkashEnabled && (
                     <button
                       type="button"
-                      onClick={() => setSelectedGateway('manual_bkash')}
-                      className={`text-left rounded-xl border p-4 transition-all ${
+                      onClick={() => {
+                        setSelectedGateway('manual_bkash');
+                        setDisplayCurrency('bdt');
+                      }}
+                      className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all ${
                         selectedGateway === 'manual_bkash'
-                          ? 'border-[#E2136E] bg-[#E2136E]/[0.05] dark:bg-[#E2136E]/10 ring-1 ring-[#E2136E]/30'
-                          : 'border-slate-200 dark:border-[#1E2436] hover:border-[#E2136E]/50'
+                          ? 'border-[#E2136E] bg-[#E2136E]/10 text-[#C60E5F] dark:text-[#FF6CA8] ring-1 ring-[#E2136E]/30'
+                          : 'border-slate-200 dark:border-[#242B3E] text-slate-700 dark:text-slate-300 hover:border-[#E2136E]/50'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Smartphone className="w-4 h-4 text-[#E2136E]" />
-                          <span className="text-sm font-bold text-slate-950 dark:text-white">
-                            bKash (Manual)
-                          </span>
-                        </div>
-                        <span
-                          className={`text-[11px] font-mono ${
-                            isManualMethodReady(manualPayment, 'bkash')
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          {isManualMethodReady(manualPayment, 'bkash') ? 'Active' : 'Number Unset'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Send Money / Payment via bKash &amp; submit TrxID for fast approval
-                      </p>
-                      <p className="mt-1 text-[11px] font-mono text-slate-400">
-                        Currency: BDT (৳) · Bangladesh
-                      </p>
+                      <Smartphone className="w-3.5 h-3.5 text-[#E2136E]" />
+                      <span>bKash</span>
+                      <span className="text-[10px] font-mono opacity-80">
+                        {isManualMethodReady(manualPayment, 'bkash') ? '৳ BDT' : 'Unset'}
+                      </span>
                     </button>
                   )}
 
-                  {manualPayment.nagadEnabled && (
+                  {hasManualOption && manualPayment?.nagadEnabled && (
                     <button
                       type="button"
-                      onClick={() => setSelectedGateway('manual_nagad')}
-                      className={`text-left rounded-xl border p-4 transition-all ${
+                      onClick={() => {
+                        setSelectedGateway('manual_nagad');
+                        setDisplayCurrency('bdt');
+                      }}
+                      className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all ${
                         selectedGateway === 'manual_nagad'
-                          ? 'border-[#F15A24] bg-[#F15A24]/[0.05] dark:bg-[#F15A24]/10 ring-1 ring-[#F15A24]/30'
-                          : 'border-slate-200 dark:border-[#1E2436] hover:border-[#F15A24]/50'
+                          ? 'border-[#F15A24] bg-[#F15A24]/10 text-[#D94D1B] dark:text-[#FF8A5C] ring-1 ring-[#F15A24]/30'
+                          : 'border-slate-200 dark:border-[#242B3E] text-slate-700 dark:text-slate-300 hover:border-[#F15A24]/50'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Smartphone className="w-4 h-4 text-[#F15A24]" />
-                          <span className="text-sm font-bold text-slate-950 dark:text-white">
-                            Nagad (Manual)
-                          </span>
-                        </div>
-                        <span
-                          className={`text-[11px] font-mono ${
-                            isManualMethodReady(manualPayment, 'nagad')
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          {isManualMethodReady(manualPayment, 'nagad') ? 'Active' : 'Number Unset'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        Send Money / Payment via Nagad &amp; submit TrxID for fast approval
-                      </p>
-                      <p className="mt-1 text-[11px] font-mono text-slate-400">
-                        Currency: BDT (৳) · Bangladesh
-                      </p>
+                      <Smartphone className="w-3.5 h-3.5 text-[#F15A24]" />
+                      <span>Nagad</span>
+                      <span className="text-[10px] font-mono opacity-80">
+                        {isManualMethodReady(manualPayment, 'nagad') ? '৳ BDT' : 'Unset'}
+                      </span>
                     </button>
                   )}
-                </div>
-              )}
 
-              {gateways.length > 0 && (
-                <div
-                  className={`grid grid-cols-1 gap-3 ${
-                    gateways.length === 1
-                      ? 'md:grid-cols-1 sm:max-w-md'
-                      : gateways.length === 2
-                        ? 'md:grid-cols-2'
-                        : 'md:grid-cols-3'
-                  }`}
-                >
                   {gateways.map((gw) => (
                     <button
                       key={gw.gateway}
                       type="button"
-                      onClick={() => setSelectedGateway(gw.gateway)}
-                      className={`text-left rounded-lg border p-3.5 transition-colors ${
+                      onClick={() => {
+                        setSelectedGateway(gw.gateway);
+                        if (gw.gateway === 'stripe') setDisplayCurrency('usd');
+                      }}
+                      className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all ${
                         selectedGateway === gw.gateway
-                          ? 'border-[#4F6BFF] bg-[#4F6BFF]/5'
-                          : 'border-slate-200 dark:border-[#1E2436] hover:border-slate-300 dark:hover:border-[#2A334B]'
+                          ? 'border-[#4F6BFF] bg-[#4F6BFF]/10 text-[#4F6BFF] ring-1 ring-[#4F6BFF]/30'
+                          : 'border-slate-200 dark:border-[#242B3E] text-slate-700 dark:text-slate-300 hover:border-[#4F6BFF]/50'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-950 dark:text-white">
-                          {gw.label}
-                        </span>
-                        <span
-                          className={`text-[11px] font-mono ${
-                            gw.configured
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          {gw.configured ? 'Ready' : 'Env Unset'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{gw.region}</p>
-                      <p className="mt-1 text-[11px] font-mono text-slate-400">
-                        Currencies: {gw.currencies.join(', ')}
-                      </p>
+                      <CreditCard className="w-3.5 h-3.5" />
+                      <span>{gw.label}</span>
+                      <span className="text-[10px] font-mono opacity-80">
+                        {gw.configured ? gw.currencies[0] : 'Unset'}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -787,13 +840,13 @@ export function SubscriptionBillingView({
 
             {/* Active Promotional Offer Banner */}
             {isPromoCampaignActive(promoCampaign) && promoCampaign && (
-              <div className="rounded-xl border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="rounded-2xl border border-emerald-300 dark:border-emerald-500/30 bg-gradient-to-r from-emerald-50 to-teal-50/70 dark:from-emerald-500/15 dark:to-teal-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 text-white text-[11px] font-mono font-semibold shrink-0">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-mono font-semibold shrink-0">
                     <Tag className="w-3 h-3" />
                     {promoCampaign.badgeText || `${promoCampaign.discountPercent}% OFF`}
                   </span>
-                  <span className="text-xs font-medium text-emerald-950 dark:text-emerald-100 truncate">
+                  <span className="text-xs font-semibold text-emerald-950 dark:text-emerald-100 truncate">
                     {promoCampaign.title}
                   </span>
                 </div>
@@ -805,10 +858,16 @@ export function SubscriptionBillingView({
               </div>
             )}
 
-            {/* Plan Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* 4-Tier Pricing Cards */}
+            <motion.div
+              variants={staggerContainerVariants}
+              initial="initial"
+              animate="animate"
+              className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5 items-stretch pt-1"
+            >
               {plans.map((plan) => {
                 const isCurrent = plan.id === user.planId;
+                const isPopular = plan.slug === 'pro' || plan.tierLevel === 2;
                 const pricing = calculatePlanEffectivePricing(plan, promoCampaign);
                 const effectiveCycleUsd =
                   billingCycle === 'yearly'
@@ -830,19 +889,29 @@ export function SubscriptionBillingView({
                   billingCycle === 'yearly'
                     ? pricing.yearlyOriginalUsd / 12
                     : pricing.monthlyOriginalUsd;
-                const bdtTotal =
+                const bdtCycleTotal =
                   effectiveCycleUsd > 0
-                    ? calculateManualBdtAmount(effectiveCycleUsd, manualPayment?.bdtRate ?? 120)
+                    ? calculateManualBdtAmount(effectiveCycleUsd, bdtRate)
                     : 0;
-                const originalBdtTotal =
-                  originalCycleUsd > 0
-                    ? calculateManualBdtAmount(originalCycleUsd, manualPayment?.bdtRate ?? 120)
+                const bdtMonthlyEquivalent =
+                  effectiveMonthlyEquivalent > 0
+                    ? calculateManualBdtAmount(effectiveMonthlyEquivalent, bdtRate)
                     : 0;
-                const isManualSelected =
-                  selectedGateway === 'manual_bkash' || selectedGateway === 'manual_nagad';
+                const originalBdtMonthlyEquivalent =
+                  originalMonthlyEquivalent > 0
+                    ? calculateManualBdtAmount(originalMonthlyEquivalent, bdtRate)
+                    : 0;
+
+                // Volume bonus relative to standard 500,000 credits/$1 retail rate
+                const baseCreditAtList = Math.max(0, plan.monthlyPriceUsd) * 500_000;
+                const bonusCreditsPct =
+                  baseCreditAtList > 0
+                    ? Math.round(((plan.monthlyCredits - baseCreditAtList) / baseCreditAtList) * 100)
+                    : 0;
+
                 const ctaLabel = isCurrent
                   ? 'Current Plan'
-                  : plan.monthlyPriceUsd === 0
+                  : effectiveCycleUsd <= 0
                   ? 'Switch to Free'
                   : !hasAnyPaymentMethod
                   ? 'Payments Disabled'
@@ -853,60 +922,138 @@ export function SubscriptionBillingView({
                   : `Checkout via ${selectedGateway.toUpperCase()}`;
 
                 return (
-                  <div
+                  <motion.div
                     key={plan.id}
-                    className={`flex flex-col rounded-xl border p-5 bg-white dark:bg-[#10131C] ${
-                      isCurrent ? 'border-[#4F6BFF]' : 'border-slate-200 dark:border-[#1E2436]'
+                    variants={staggerItemVariants}
+                    className={`zelora-interactive-card relative flex flex-col rounded-2xl border p-6 ${
+                      isPopular
+                        ? 'border-[#4F6BFF] bg-gradient-to-b from-[#4F6BFF]/[0.06] via-white to-white dark:from-[#4F6BFF]/[0.12] dark:via-[#10131C] dark:to-[#10131C] ring-1 ring-[#4F6BFF]/30 shadow-lg shadow-[#4F6BFF]/10'
+                        : isCurrent
+                        ? 'border-emerald-500/70 bg-white dark:bg-[#10131C] shadow-sm'
+                        : 'border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] hover:border-slate-300 dark:hover:border-[#2C3550] shadow-sm'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="font-display text-base font-bold text-slate-950 dark:text-white">
-                        {plan.name}
-                      </h3>
-                      {activeDiscountPct > 0 && pricing.badgeText && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
-                          {pricing.badgeText}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      {plan.targetAudience}
-                    </p>
-                    <div className="mt-4 flex items-baseline gap-2 flex-wrap">
-                      <p className="font-mono text-2xl font-bold text-slate-950 dark:text-white tabular-nums">
-                        ${formatUsdPrice(effectiveMonthlyEquivalent)}
-                        <span className="text-xs font-normal text-slate-500">/mo</span>
-                      </p>
-                      {activeDiscountPct > 0 && (
-                        <span className="font-mono text-xs line-through text-slate-400 tabular-nums">
-                          ${formatUsdPrice(originalMonthlyEquivalent)}/mo
-                        </span>
-                      )}
-                    </div>
-                    {billingCycle === 'yearly' && effectiveCycleUsd > 0 && (
-                      <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        Billed ${formatUsdPrice(effectiveCycleUsd)}/yr
-                      </p>
+                    {isPopular && (
+                      <div className="absolute -top-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-3 py-0.5 rounded-full bg-gradient-to-r from-[#4F6BFF] to-[#6366F1] text-white text-[10px] font-bold uppercase tracking-wider shadow-sm whitespace-nowrap">
+                        <Crown className="w-3 h-3" />
+                        <span>Most Popular</span>
+                      </div>
                     )}
-                    {isManualSelected && bdtTotal > 0 && (
-                      <p className="mt-0.5 text-xs font-mono font-semibold text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
-                        ৳{bdtTotal.toLocaleString()} BDT/{billingCycle === 'yearly' ? 'yr' : 'mo'}
-                        {activeDiscountPct > 0 && originalBdtTotal > bdtTotal && (
-                          <span className="ml-1.5 font-normal line-through text-slate-400">
-                            ৳{originalBdtTotal.toLocaleString()}
+
+                    {/* Title & Badges */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white">
+                          {plan.name}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed min-h-[2.25rem]">
+                          {plan.targetAudience}
+                        </p>
+                      </div>
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        {isCurrent && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold uppercase tracking-wide">
+                            Active
                           </span>
                         )}
-                      </p>
-                    )}
-                    <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                      {plan.monthlyCredits.toLocaleString()} credits · {plan.dailyRequestLimit} req/day
-                    </p>
+                        {activeDiscountPct > 0 && pricing.badgeText && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold">
+                            {pricing.badgeText}
+                          </span>
+                        )}
+                        {bonusCreditsPct >= 10 && (
+                          <span className="px-2 py-0.5 rounded-full bg-[#4F6BFF]/10 text-[#4F6BFF] text-[10px] font-mono font-semibold">
+                            +{bonusCreditsPct}% Bonus
+                          </span>
+                        )}
+                      </div>
+                    </div>
 
-                    <ul className="mt-4 space-y-2 text-xs text-slate-600 dark:text-slate-300 flex-1">
+                    {/* Price Block */}
+                    <div className="mt-4 pt-4 border-t border-slate-100 dark:border-[#1B2030]">
+                      {effectiveCycleUsd <= 0 ? (
+                        <div className="flex items-baseline gap-2">
+                          <span className="font-display text-3xl font-bold text-slate-950 dark:text-white">
+                            Free
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            ৳0 forever
+                          </span>
+                        </div>
+                      ) : showBdtPrimary ? (
+                        <>
+                          <div className="flex items-baseline gap-2 flex-wrap">
+                            <p className="font-display text-3xl font-bold text-slate-950 dark:text-white tabular-nums">
+                              ৳{bdtMonthlyEquivalent.toLocaleString()}
+                              <span className="text-xs font-normal text-slate-500">/mo</span>
+                            </p>
+                            {activeDiscountPct > 0 &&
+                              originalBdtMonthlyEquivalent > bdtMonthlyEquivalent && (
+                                <span className="font-mono text-xs line-through text-slate-400 tabular-nums">
+                                  ৳{originalBdtMonthlyEquivalent.toLocaleString()}
+                                </span>
+                              )}
+                          </div>
+                          <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            ${formatUsdPrice(effectiveMonthlyEquivalent)} USD/mo
+                            {billingCycle === 'yearly' &&
+                              ` · Billed ৳${bdtCycleTotal.toLocaleString()}/yr`}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex items-baseline gap-2 flex-wrap">
+                            <p className="font-display text-3xl font-bold text-slate-950 dark:text-white tabular-nums">
+                              ${formatUsdPrice(effectiveMonthlyEquivalent)}
+                              <span className="text-xs font-normal text-slate-500">/mo</span>
+                            </p>
+                            {activeDiscountPct > 0 && (
+                              <span className="font-mono text-xs line-through text-slate-400 tabular-nums">
+                                ${formatUsdPrice(originalMonthlyEquivalent)}/mo
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            {isManualSelected || hasManualOption
+                              ? `৳${bdtMonthlyEquivalent.toLocaleString()} BDT/mo`
+                              : ''}
+                            {billingCycle === 'yearly' &&
+                              `${isManualSelected || hasManualOption ? ' · ' : ''}Billed $${formatUsdPrice(effectiveCycleUsd)}/yr`}
+                          </p>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Key Quota Spec Chips */}
+                    <div className="mt-4 grid grid-cols-3 gap-1.5 rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-2.5 text-center">
+                      <div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Credits</p>
+                        <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                          {formatCompactCredits(plan.monthlyCredits)}
+                        </p>
+                      </div>
+                      <div className="border-x border-slate-200/80 dark:border-[#1B2030]">
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Req/Day</p>
+                        <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                          {plan.dailyRequestLimit.toLocaleString()}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">Max Tok</p>
+                        <p className="font-mono text-xs font-bold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                          {Math.round(plan.maxOutputTokens / 1024)}K
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Feature List */}
+                    <ul className="mt-4 space-y-2.5 text-xs text-slate-600 dark:text-slate-300 flex-1">
                       {plan.features.map((f, i) => (
                         <li key={i} className="flex items-start gap-2">
-                          <Check className="w-3.5 h-3.5 text-[#4F6BFF] shrink-0 mt-0.5" />
-                          <span>{f}</span>
+                          <span className="mt-0.5 w-4 h-4 rounded-full bg-[#4F6BFF]/10 text-[#4F6BFF] inline-flex items-center justify-center shrink-0">
+                            <Check className="w-2.5 h-2.5 stroke-[2.5]" />
+                          </span>
+                          <span className="leading-snug">{f}</span>
                         </li>
                       ))}
                     </ul>
@@ -915,22 +1062,61 @@ export function SubscriptionBillingView({
                       type="button"
                       disabled={isCurrent || checkoutBusyId === plan.id}
                       onClick={() => handleCheckout(plan)}
-                      className={`mt-5 w-full py-2 px-3 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 ${
+                      className={`mt-5 w-full py-2.5 px-4 rounded-xl text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 ${
                         isCurrent
                           ? 'bg-slate-100 dark:bg-[#191F30] text-slate-500 dark:text-slate-400 cursor-default'
-                          : selectedGateway === 'manual_bkash' && plan.monthlyPriceUsd > 0
-                          ? 'bg-[#E2136E] hover:bg-[#C60E5F] text-white'
-                          : selectedGateway === 'manual_nagad' && plan.monthlyPriceUsd > 0
-                          ? 'bg-[#F15A24] hover:bg-[#D94D1B] text-white'
-                          : 'bg-[#4F6BFF] hover:bg-[#3E58E8] text-white'
+                          : selectedGateway === 'manual_bkash' && effectiveCycleUsd > 0
+                          ? 'bg-[#E2136E] hover:bg-[#C60E5F] text-white shadow-sm shadow-[#E2136E]/25'
+                          : selectedGateway === 'manual_nagad' && effectiveCycleUsd > 0
+                          ? 'bg-[#F15A24] hover:bg-[#D94D1B] text-white shadow-sm shadow-[#F15A24]/25'
+                          : isPopular && effectiveCycleUsd > 0
+                          ? 'bg-gradient-to-r from-[#4F6BFF] to-[#6366F1] hover:opacity-95 text-white shadow-md shadow-[#4F6BFF]/25'
+                          : 'bg-[#4F6BFF] hover:bg-[#3E58E8] text-white shadow-sm'
                       }`}
                     >
                       {checkoutBusyId === plan.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                       <span>{ctaLabel}</span>
                     </button>
-                  </div>
+                  </motion.div>
                 );
               })}
+            </motion.div>
+
+            {/* Bottom Value & Guarantee Strip */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#1B2030] bg-white/70 dark:bg-[#10131C]/70 p-3.5 flex items-start gap-3">
+                <Zap className="w-4 h-4 text-[#4F6BFF] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                    Smart Brain Cost-Saver
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Auto mode stretches your credits further with smart routing &amp; caching.
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#1B2030] bg-white/70 dark:bg-[#10131C]/70 p-3.5 flex items-start gap-3">
+                <Layers className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                    4 Top AI Families in 1 App
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    ChatGPT, Gemini, Claude &amp; Grok plus Image &amp; Video Studios.
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#1B2030] bg-white/70 dark:bg-[#10131C]/70 p-3.5 flex items-start gap-3">
+                <ShieldCheck className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                    Cancel or Switch Anytime
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Fast bKash, Nagad &amp; automated card verification with zero hidden fees.
+                  </p>
+                </div>
+              </div>
             </div>
 
             <ManualPaymentModal
@@ -1146,10 +1332,18 @@ export function SettingsProfileView({
     setError(null);
     setFeedback(null);
     try {
-      await api.changePassword({ currentPassword, newPassword });
+      const res = await api.changePassword({
+        ...(user.hasPassword !== false ? { currentPassword } : {}),
+        newPassword,
+      });
       setCurrentPassword('');
       setNewPassword('');
-      setFeedback('Password updated securely.');
+      if (res.user) {
+        onUserUpdated(res.user);
+      } else if (user.hasPassword === false) {
+        onUserUpdated({ ...user, hasPassword: true });
+      }
+      setFeedback(user.hasPassword === false ? 'Account password set securely.' : 'Password updated securely.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to change password.');
     } finally {
@@ -1354,25 +1548,34 @@ export function SettingsProfileView({
               onSubmit={handlePasswordChange}
               className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4"
             >
-              <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
-                Change Password
-              </h2>
               <div>
-                <label
-                  htmlFor="cur-pw"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  Current Password
-                </label>
-                <input
-                  id="cur-pw"
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100"
-                />
+                <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                  {user.hasPassword === false ? 'Set Account Password' : 'Change Password'}
+                </h2>
+                {user.hasPassword === false && (
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    You signed in with Google or OTP. Set a password if you also want to sign in with your email or phone and password.
+                  </p>
+                )}
               </div>
+              {user.hasPassword !== false && (
+                <div>
+                  <label
+                    htmlFor="cur-pw"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Current Password
+                  </label>
+                  <input
+                    id="cur-pw"
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#242B3E] bg-white dark:bg-[#0B0E17] px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
               <div>
                 <label
                   htmlFor="new-pw"
@@ -1395,7 +1598,7 @@ export function SettingsProfileView({
                 disabled={saving}
                 className="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-[#4F6BFF] hover:bg-[#3E58E8]"
               >
-                Update Password
+                {user.hasPassword === false ? 'Set Password' : 'Update Password'}
               </button>
             </form>
 

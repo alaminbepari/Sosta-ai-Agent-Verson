@@ -424,6 +424,7 @@ export function parseVoiceCommand(transcript: string): VoiceCommandAction {
 
   const closeVoicePatterns = [
     /^(close|end|exit|stop)\s+(live\s+)?(voice|voice chat|voice mode|call)$/,
+    /^goodbye sosta(\s?ai)?$/,
     /^goodbye zelora$/,
     /^ভ[য়ে]েস(\s+চ্যাট|\s+মোড)?\s+বন্ধ\s+কর(ো|েন)?$/,
     /^voice(\s+chat|\s+mode)?\s+bondho\s+kor(o|en)?$/,
