@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ChevronDown, Lock, Sparkles } from 'lucide-react';
 import type { AIModelRecord } from '../../shared/types';
@@ -48,6 +48,8 @@ export function ModelSelectorDropdown({
 }: ModelSelectorDropdownProps) {
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [resolvedPlacement, setResolvedPlacement] = useState<'bottom' | 'top'>(placement);
+  const [menuMaxHeight, setMenuMaxHeight] = useState<number>(340);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const listboxId = useId();
@@ -141,9 +143,28 @@ export function ModelSelectorDropdown({
     }
   };
 
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || typeof window === 'undefined') return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const headerReservePx = 72;
+    const edgePaddingPx = 16;
+    const spaceAbove = Math.max(0, rect.top - headerReservePx);
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - edgePaddingPx);
+
+    let nextPlacement: 'bottom' | 'top' = placement;
+    if (placement === 'top' && spaceAbove < 320 && spaceBelow >= spaceAbove) {
+      nextPlacement = 'bottom';
+    } else if (placement === 'bottom' && spaceBelow < 220 && spaceAbove > spaceBelow) {
+      nextPlacement = 'top';
+    }
+    const available = nextPlacement === 'top' ? spaceAbove : spaceBelow;
+    setResolvedPlacement(nextPlacement);
+    setMenuMaxHeight(Math.max(150, Math.min(340, Math.floor(available - 16))));
+  }, [open, placement]);
+
   const isHeader = variant === 'header';
   const isComposer = variant === 'composer';
-  const isTopPlacement = placement === 'top';
+  const isTopPlacement = resolvedPlacement === 'top';
 
   const triggerClassName = isHeader
     ? `group inline-flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-full text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.01em] text-[#0D0D0D] dark:text-[#ECECEC] transition-all duration-200 max-w-full min-w-0 cursor-pointer select-none active:scale-[0.98] ${
@@ -223,7 +244,10 @@ export function ModelSelectorDropdown({
             exit="exit"
             className={`absolute ${popoverPositionClass} z-50 rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden ${popoverWidthClass}`}
           >
-            <div className="max-h-[min(360px,54vh)] overflow-y-auto overscroll-contain space-y-0.5 pr-0.5">
+            <div
+              style={{ maxHeight: `${menuMaxHeight}px` }}
+              className="overflow-y-auto overscroll-contain space-y-0.5 pr-0.5"
+            >
               {hasAutoOption && (
                 <>
                   <button

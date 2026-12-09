@@ -959,7 +959,7 @@ export function UserWorkspace({
       {/* Scrollable Navigation + Projects + Pinned + Chats */}
       <div
         data-testid="sidebar-scroll-container"
-        className="flex-1 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-24"
+        className="flex-1 min-h-0 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-4"
       >
         <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
           {canUseImages &&
@@ -1162,9 +1162,9 @@ export function UserWorkspace({
         </div>
       </div>
 
-      {/* Bottom Floating Bar: soft bottom fade + matched-height compact Royal-Blue Chat Pill & Circular Avatar */}
-      <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pt-10 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-white via-white/95 via-60% to-transparent lg:from-[#F9F9F9] lg:via-[#F9F9F9]/95 dark:from-[#171717] dark:via-[#171717]/95">
-        <div className="pointer-events-auto relative flex items-center justify-between gap-2.5">
+      {/* Bottom Sticky Footer Bar: compact Royal-Blue Chat Pill & Circular Avatar without occluding scroll items */}
+      <div className="relative shrink-0 px-4 pt-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-[#EBEBEB]/80 dark:border-[#242424] bg-white lg:bg-[#F9F9F9] dark:bg-[#171717]">
+        <div className="relative flex items-center justify-between gap-2.5">
           {/* Upward Account Popover Menu */}
           <AnimatePresence>
             {accountMenuOpen && (
@@ -1621,7 +1621,8 @@ export function UserWorkspace({
                               {c.title}
                             </p>
                             <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] font-mono tabular-nums">
-                              {c.mode} · {c.messageCount ?? 0} messages · Updated{' '}
+                              {c.mode} · {c.messageCount ?? 0}{' '}
+                              {(c.messageCount ?? 0) === 1 ? 'message' : 'messages'} · Updated{' '}
                               {new Date(c.updatedAt).toLocaleString()}
                             </p>
                           </button>

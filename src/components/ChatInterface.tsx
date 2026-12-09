@@ -1544,7 +1544,7 @@ export function ChatInterface({
 
   const activePlaceholder =
     mode === 'chat'
-      ? 'Ask anything, build an app, or generate images & videos...'
+      ? 'Ask anything, create apps or media...'
       : modeMeta.placeholder;
 
   useEffect(() => {
@@ -1668,7 +1668,7 @@ export function ChatInterface({
                     type="button"
                     onClick={() => setAttachMenuOpen((prev) => !prev)}
                     disabled={isStreaming}
-                    aria-label="Add photos, files, or tools"
+                    aria-label={attachMenuOpen ? 'Close attachment and tool options' : 'Add photos, files, or tools'}
                     aria-expanded={attachMenuOpen}
                     aria-haspopup="menu"
                     className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 ${
@@ -2207,11 +2207,7 @@ export function ChatInterface({
                 Project · {activeProjectName}
               </p>
             )}
-            <h1
-              className={`font-display text-[23px] sm:text-[28px] lg:text-[30px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance ${
-                !isGuest && mode === 'chat' ? 'hidden lg:block lg:mb-6' : 'mb-4 lg:mb-6'
-              }`}
-            >
+            <h1 className="font-display text-[23px] sm:text-[28px] lg:text-[30px] font-semibold tracking-[-0.02em] leading-tight text-[#0D0D0D] dark:text-white text-center text-balance mb-4 lg:mb-6">
               {modeMeta.heading}
             </h1>
 

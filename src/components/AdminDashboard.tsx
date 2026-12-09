@@ -113,7 +113,7 @@ import {
   saveFirestorePaymentConfig,
 } from '../lib/firestoreSync';
 
-const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
+const OWNER_ADMIN_EMAIL = 'shuvoniloy7@gmail.com';
 const ALL_CAPABILITIES: ModelCapability[] = [
   'chat',
   'writing',

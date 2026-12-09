@@ -42,7 +42,7 @@ import {
   verifyTotpCode,
 } from '../adminSecurity';
 
-const OWNER_ADMIN_EMAIL = 'alaminislambepari7@gmail.com';
+const OWNER_ADMIN_EMAIL = 'shuvoniloy7@gmail.com';
 
 export const authRouter = Router();
 

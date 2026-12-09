@@ -288,7 +288,7 @@ export function UsageCreditsView({
                           {(l.inputTokens + l.outputTokens).toLocaleString()}
                         </td>
                         <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-900 dark:text-white">
-                          -{l.creditsUsed}
+                          {l.creditsUsed > 0 ? `-${l.creditsUsed}` : '0'}
                         </td>
                         <td className="py-3 px-4 text-right text-xs">
                           <span

@@ -137,7 +137,7 @@ export function ProviderSelectorDropdown({
             initial="initial"
             animate="animate"
             exit="exit"
-            className="absolute top-full left-0 mt-2 z-50 w-[min(300px,calc(100vw-2rem))] sm:w-[316px] origin-top-left rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden"
+            className="absolute top-full left-0 mt-2 z-50 w-[min(328px,calc(100vw-2rem))] sm:w-[356px] origin-top-left rounded-2xl border border-[#E6E6E6] dark:border-[#363636] bg-white/95 dark:bg-[#252525]/95 backdrop-blur-xl shadow-[0_14px_40px_rgba(0,0,0,0.14)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.48)] p-1.5 overflow-hidden"
           >
             <div className="space-y-0.5">
               {familiesToShow.map((family, idx) => {
