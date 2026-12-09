@@ -28,6 +28,7 @@ import type {
   SubscriptionPlanRecord,
 } from '../../shared/types';
 import { detectUnifiedChatIntent } from '../../shared/unifiedChatIntent';
+import { detectAutoWebResearch } from '../../shared/autoWebIntent';
 import { executeUnifiedChatMediaGeneration } from '../unifiedMediaRouter';
 import {
   buildManualGatewaySessionKey,
@@ -758,11 +759,13 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       return;
     }
 
+    const guestAutoWeb =
+      effectiveGuestMode === 'chat' && detectAutoWebResearch(parsed.data.content);
     const guestAgentActive =
       effectiveGuestMode === 'coding'
         ? parsed.data.agentEnabled !== false
-        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled);
-    const guestWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled);
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || guestAutoWeb);
+    const guestWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || guestAutoWeb);
 
     if (guestBrain.instantReply && !guestAgentActive) {
       sendEvent('chunk', { text: guestBrain.instantReply });
@@ -1702,11 +1705,13 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       return;
     }
 
+    const authAutoWeb =
+      effectiveAuthMode === 'chat' && detectAutoWebResearch(parsed.data.content);
     const authAgentActive =
       effectiveAuthMode === 'coding'
         ? parsed.data.agentEnabled !== false
-        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled);
-    const authWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled);
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || authAutoWeb);
+    const authWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb);
 
     const cachedReply =
       !brain.instantReply && brain.cacheEligible && !authWebTools

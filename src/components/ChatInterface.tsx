@@ -45,7 +45,6 @@ import type {
   AgentStepEvent,
   CodingAgentMode,
 } from '../../shared/agentPipeline';
-import type { UnifiedCapabilityMode } from '../../shared/unifiedChatIntent';
 import type {
   AIModelRecord,
   AttachmentPayload,
@@ -159,22 +158,19 @@ const MODE_HEADINGS: Record<WorkspaceMode, { heading: string; placeholder: strin
   },
 };
 
-const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: string; capability?: UnifiedCapabilityMode }>> = {
+const QUICK_STARTERS: Record<WorkspaceMode, Array<{ label: string; prompt: string }>> = {
   chat: [
     {
       label: 'Build an app',
       prompt: 'Build a sleek interactive expense tracker app with add/delete and category filter.',
-      capability: 'coding',
     },
     {
       label: 'Create an image',
       prompt: 'Generate a modern minimalist tech logo and futuristic workspace illustration in 16:9.',
-      capability: 'image',
     },
     {
       label: 'Create a video',
       prompt: 'Generate a 5s 16:9 cinematic video of golden sunset waves crashing on a calm beach.',
-      capability: 'video',
     },
     { label: 'Research & summarize', prompt: 'Explain how modern AI agents work in 5 crisp bullet points.' },
   ],
@@ -326,7 +322,6 @@ export function ChatInterface({
   const [writingFormat, setWritingFormat] = useState('Article / Memo');
   const [writingAudience, setWritingAudience] = useState('General Readers');
   const [codingAgentMode, setCodingAgentMode] = useState<CodingAgentMode>('trio');
-  const [chatCapability, setChatCapability] = useState<UnifiedCapabilityMode>('auto');
   const [agentStages, setAgentStages] = useState<AgentStageEvent[]>([]);
   const [agentSteps, setAgentSteps] = useState<AgentStepEvent[]>([]);
   const [streamingMedia, setStreamingMedia] = useState<GeneratedMediaItem[]>([]);
@@ -1050,14 +1045,8 @@ export function ChatInterface({
           modelId: activeModel?.id,
           autoMode: isAutoModelMode,
           mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
-          agentMode:
-            mode === 'coding'
-              ? codingAgentMode
-              : mode === 'chat' && chatCapability === 'coding'
-              ? codingAgentMode
-              : 'single',
-          capability: mode === 'chat' ? chatCapability : undefined,
-          agentEnabled: mode === 'coding' || (mode === 'chat' && chatCapability === 'coding') ? true : webSearchEnabled,
+          agentMode: mode === 'coding' || mode === 'chat' ? codingAgentMode : 'single',
+          agentEnabled: mode === 'coding' || webSearchEnabled ? true : undefined,
           webSearchEnabled,
           isVoiceMode: opts.isVoiceMode,
           history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
@@ -1269,14 +1258,8 @@ export function ChatInterface({
           modelId: activeModel.id,
           autoMode: isAutoModelMode,
           mode,
-          agentMode:
-            mode === 'coding'
-              ? codingAgentMode
-              : mode === 'chat' && chatCapability === 'coding'
-              ? codingAgentMode
-              : 'single',
-          capability: mode === 'chat' ? chatCapability : undefined,
-          agentEnabled: mode === 'coding' || (mode === 'chat' && chatCapability === 'coding') ? true : webSearchEnabled,
+          agentMode: mode === 'coding' || mode === 'chat' ? codingAgentMode : 'single',
+          agentEnabled: mode === 'coding' || webSearchEnabled ? true : undefined,
           webSearchEnabled,
           content: opts.content,
           modeOptions: getModeOptions(),
@@ -1559,13 +1542,7 @@ export function ChatInterface({
 
   const activePlaceholder =
     mode === 'chat'
-      ? chatCapability === 'image'
-        ? 'Describe an image to generate right here in Chat...'
-        : chatCapability === 'video'
-        ? 'Describe a video scene to generate right here in Chat...'
-        : chatCapability === 'coding'
-        ? 'Describe an app or website to build in Browser Canvas...'
-        : 'Ask anything, build an app, or generate images & videos...'
+      ? 'Ask anything, build an app, or generate images & videos...'
       : modeMeta.placeholder;
 
   useEffect(() => {
@@ -1746,17 +1723,12 @@ export function ChatInterface({
                             role="menuitem"
                             onClick={() => {
                               setAttachMenuOpen(false);
-                              if (mode === 'chat') {
-                                setChatCapability('image');
-                                textareaRef.current?.focus();
-                              } else {
-                                onNavigateSection?.('images');
-                              }
+                              onNavigateSection?.('images');
                             }}
                             className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
                           >
                             <Sparkles className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Create image{mode === 'chat' ? ' (inline)' : ''}</span>
+                            <span>Create image</span>
                           </button>
                         )}
                         {videoStudioEnabled && (
@@ -1765,32 +1737,12 @@ export function ChatInterface({
                             role="menuitem"
                             onClick={() => {
                               setAttachMenuOpen(false);
-                              if (mode === 'chat') {
-                                setChatCapability('video');
-                                textareaRef.current?.focus();
-                              } else {
-                                onNavigateSection?.('videos');
-                              }
+                              onNavigateSection?.('videos');
                             }}
                             className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
                           >
                             <Clapperboard className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Create video{mode === 'chat' ? ' (inline)' : ''}</span>
-                          </button>
-                        )}
-                        {mode === 'chat' && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAttachMenuOpen(false);
-                              setChatCapability('coding');
-                              textareaRef.current?.focus();
-                            }}
-                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                          >
-                            <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Build web app (Canvas)</span>
+                            <span>Create video</span>
                           </button>
                         )}
                         <button
@@ -1860,7 +1812,7 @@ export function ChatInterface({
                   }}
                 />
 
-                {(mode === 'coding' || (mode === 'chat' && chatCapability === 'coding')) && (
+                {mode === 'coding' && (
                   <div
                     role="group"
                     aria-label="Coding AI mode"
@@ -1891,37 +1843,6 @@ export function ChatInterface({
                       <Bot className="w-3 h-3 shrink-0" />
                       <span>Trio Agent</span>
                     </button>
-                  </div>
-                )}
-
-                {mode === 'chat' && (
-                  <div
-                    role="group"
-                    aria-label="Unified Chat capabilities"
-                    data-testid="unified-capability-bar"
-                    className="hidden sm:inline-flex items-center p-0.5 rounded-full border border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F7F7F8] dark:bg-[#222222] shrink-0"
-                  >
-                    {(
-                      [
-                        { id: 'auto', label: 'Auto' },
-                        { id: 'coding', label: 'App' },
-                        ...(imageStudioEnabled ? [{ id: 'image', label: 'Image' }] : []),
-                        ...(videoStudioEnabled ? [{ id: 'video', label: 'Video' }] : []),
-                      ] as Array<{ id: UnifiedCapabilityMode; label: string }>
-                    ).map((cap) => (
-                      <button
-                        key={cap.id}
-                        type="button"
-                        onClick={() => setChatCapability(cap.id)}
-                        className={`px-2 py-1 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                          chatCapability === cap.id
-                            ? 'bg-white dark:bg-[#383838] text-[#0D0D0D] dark:text-white shadow-xs'
-                            : 'text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                        }`}
-                      >
-                        {cap.label}
-                      </button>
-                    ))}
                   </div>
                 )}
 
@@ -2321,10 +2242,7 @@ export function ChatInterface({
               {imageStudioEnabled && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setChatCapability('image');
-                    textareaRef.current?.focus();
-                  }}
+                  onClick={() => onNavigateSection?.('images')}
                   className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
                 >
                   <ImageIcon className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
@@ -2334,10 +2252,7 @@ export function ChatInterface({
               {videoStudioEnabled && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setChatCapability('video');
-                    textareaRef.current?.focus();
-                  }}
+                  onClick={() => onNavigateSection?.('videos')}
                   className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
                 >
                   <Clapperboard className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
@@ -2346,10 +2261,7 @@ export function ChatInterface({
               )}
               <button
                 type="button"
-                onClick={() => {
-                  setChatCapability('coding');
-                  textareaRef.current?.focus();
-                }}
+                onClick={() => onNavigateSection?.('coding')}
                 className="w-fit max-w-full inline-flex items-center gap-3 px-2 py-1.5 rounded-xl text-[14px] leading-snug text-[#4B4B4B] dark:text-[#CFCFD4] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] active:scale-[0.98] transition-all text-left"
               >
                 <Code2 className="w-[18px] h-[18px] text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0 stroke-[1.75]" />
@@ -2383,9 +2295,6 @@ export function ChatInterface({
                   variants={staggerItemVariants}
                   type="button"
                   onClick={() => {
-                    if ('capability' in starter && starter.capability && mode === 'chat') {
-                      setChatCapability(starter.capability);
-                    }
                     setInput(starter.prompt);
                     textareaRef.current?.focus();
                   }}
@@ -2671,11 +2580,11 @@ export function ChatInterface({
 
                   {mode === 'coding' ||
                   (mode === 'chat' &&
-                    (chatCapability === 'coding' ||
-                      extractCodingProgressFiles(streamingText, true).length > 0 ||
+                    (extractCodingProgressFiles(streamingText, true).length > 0 ||
                       agentSteps.some((s) =>
-                        ['write_file', 'edit_file', 'verify_preview'].includes(s.toolName || '')
-                      ))) ? (
+                        ['write_file', 'edit_file', 'verify_preview', 'read_file'].includes(s.toolName || '')
+                      ) ||
+                      agentStages.some((s) => ['architect', 'builder', 'reviewer'].includes(s.stage)))) ? (
                     <>
                       <CodingProgressCard
                         isStreaming
