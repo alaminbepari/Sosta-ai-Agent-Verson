@@ -1,0 +1,486 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Private user workspace profile stored in Firestore under /users/{userId}. Strictly restricted to owner and admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "defaultModelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"]
+        },
+        "creditsBalance": {
+          "type": "number"
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "planName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "yearly"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "defaultModelId", "theme", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator lookup document stored under /admins/{adminId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AppConfigDoc": {
+      "title": "AppConfigDoc",
+      "description": "Publicly readable platform branding/settings and catalog configuration writable only by verified admins.",
+      "type": "object",
+      "properties": {
+        "siteName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "supportEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "allowRegistration": {
+          "type": "boolean"
+        },
+        "defaultFreeCredits": {
+          "type": "number"
+        },
+        "modelCount": {
+          "type": "number"
+        },
+        "planCount": {
+          "type": "number"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["siteName", "tagline", "supportEmail", "updatedAt"]
+    },
+    "PaymentConfigDoc": {
+      "title": "PaymentConfigDoc",
+      "description": "Publicly readable payment receiver and gateway visibility config stored under /appConfig/payments, writable only by verified admins.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "bkashEnabled": { "type": "boolean" },
+        "bkashNumber": { "type": "string", "maxLength": 20 },
+        "bkashAccountType": { "type": "string", "enum": ["personal", "merchant", "agent"] },
+        "nagadEnabled": { "type": "boolean" },
+        "nagadNumber": { "type": "string", "maxLength": 20 },
+        "nagadAccountType": { "type": "string", "enum": ["personal", "merchant", "agent"] },
+        "bdtRate": { "type": "number" },
+        "instructions": { "type": "string", "maxLength": 600 },
+        "stripeEnabled": { "type": "boolean" },
+        "sslcommerzEnabled": { "type": "boolean" },
+        "bkashTokenizedEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enabled",
+        "bkashEnabled",
+        "bkashNumber",
+        "bkashAccountType",
+        "nagadEnabled",
+        "nagadNumber",
+        "nagadAccountType",
+        "bdtRate",
+        "instructions",
+        "updatedAt"
+      ]
+    },
+    "ProjectDoc": {
+      "title": "ProjectDoc",
+      "description": "User-owned workspace project folder for organizing conversations.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "name", "createdAt", "updatedAt"]
+    },
+    "ConversationDoc": {
+      "title": "ConversationDoc",
+      "description": "User-owned AI conversation thread synced across devices in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["chat", "writing", "coding", "file"]
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isSaved": {
+          "type": "boolean"
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "projectId", "title", "mode", "modelId", "isSaved", "isPinned", "createdAt", "updatedAt"]
+    },
+    "MessageDoc": {
+      "title": "MessageDoc",
+      "description": "Immutable chat message belonging to a user conversation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100000
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "inputTokens": {
+          "type": "number"
+        },
+        "outputTokens": {
+          "type": "number"
+        },
+        "creditsCharged": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "conversationId", "userId", "role", "content", "modelId", "inputTokens", "outputTokens", "creditsCharged", "createdAt"]
+    },
+    "ImageHistoryDoc": {
+      "title": "ImageHistoryDoc",
+      "description": "Lightweight metadata log for generated images.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "revisedPrompt": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "4:1", "1:4", "8:1", "1:8"]
+        },
+        "imageSize": {
+          "type": "string",
+          "enum": ["1K", "2K", "4K"]
+        },
+        "creditsUsed": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "prompt", "revisedPrompt", "modelId", "aspectRatio", "imageSize", "creditsUsed", "createdAt"]
+    },
+    "VideoHistoryDoc": {
+      "title": "VideoHistoryDoc",
+      "description": "Lightweight metadata log for generated videos (never stores video bytes).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "enum": ["16:9", "9:16"]
+        },
+        "duration": {
+          "type": "string",
+          "enum": ["5s", "8s", "10s", "15s"]
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["360p", "720p", "1080p"]
+        },
+        "interactionId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "creditsUsed": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "prompt", "modelId", "aspectRatio", "duration", "resolution", "interactionId", "creditsUsed", "createdAt"]
+    },
+    "UsageLogDoc": {
+      "title": "UsageLogDoc",
+      "description": "Append-only user credit & token usage log synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["chat", "writing", "coding", "file", "image", "video"]
+        },
+        "inputTokens": {
+          "type": "number"
+        },
+        "outputTokens": {
+          "type": "number"
+        },
+        "creditsCharged": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "userId", "modelId", "mode", "inputTokens", "outputTokens", "creditsCharged", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfileDoc" },
+      "description": "Private user workspace profile isolated to owner or admin."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator lookup registry."
+    },
+    "/appConfig/{docId}": {
+      "schema": { "$ref": "#/entities/AppConfigDoc" },
+      "description": "Platform branding and catalog settings writable only by verified admins."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectDoc" },
+      "description": "User workspace projects subcollection."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/ConversationDoc" },
+      "description": "User AI conversations subcollection."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MessageDoc" },
+      "description": "Immutable chat messages inside a user conversation."
+    },
+    "/users/{userId}/imageHistory/{itemId}": {
+      "schema": { "$ref": "#/entities/ImageHistoryDoc" },
+      "description": "Metadata records for user-generated AI images."
+    },
+    "/users/{userId}/videoHistory/{itemId}": {
+      "schema": { "$ref": "#/entities/VideoHistoryDoc" },
+      "description": "Metadata records for user-generated AI videos."
+    },
+    "/users/{userId}/usageLogs/{logId}": {
+      "schema": { "$ref": "#/entities/UsageLogDoc" },
+      "description": "Append-only user credit & AI usage logs."
+    }
+  }
+}

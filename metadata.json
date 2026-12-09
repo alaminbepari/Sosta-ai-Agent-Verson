@@ -1,0 +1,6 @@
+{
+  "name": "Zelora AI",
+  "description": "One Workspace. Multiple AI Models. Multi-model AI SaaS platform with streaming chat, subscription plans, credit accounting, and enterprise admin governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,354 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --app-height: 100dvh;
+    --sat: env(safe-area-inset-top, 0px);
+    --sab: env(safe-area-inset-bottom, 0px);
+  }
+
+  html {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    background-color: #ffffff;
+    color-scheme: light;
+    font-family: var(--font-body);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    overflow-x: hidden;
+    touch-action: manipulation;
+  }
+
+  html.dark {
+    background-color: #212121;
+    color-scheme: dark;
+  }
+
+  body, #root {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
+  }
+
+  body {
+    overscroll-behavior: none;
+    -webkit-touch-callout: none;
+    transition: background-color 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+      color 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  html.zelora-app-locked,
+  html.zelora-app-locked body {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    max-width: 100%;
+    height: var(--app-height, 100dvh);
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  html.zelora-app-locked #root {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(59, 91, 255, 0.55);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Smooth tactile surface utility */
+.zelora-interactive-card {
+  transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+.zelora-interactive-card:hover {
+  transform: translateY(-2px);
+}
+
+.zelora-interactive-card:active {
+  transform: translateY(0) scale(0.992);
+}
+
+@keyframes zelora-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zelora-fade-in {
+  animation: zelora-fade-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+/* Hide scrollbars visually while preserving full native smooth touch & wheel scrolling */
+.zelora-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+.zelora-no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Prose / Markdown readability & strict mobile containment inside AI responses */
+.zelora-prose {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.zelora-prose p {
+  margin-bottom: 0.7rem;
+  line-height: 1.65;
+}
+
+.zelora-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.zelora-prose ul,
+.zelora-prose ol {
+  margin: 0.45rem 0 0.8rem 1.2rem;
+  max-width: 100%;
+}
+
+.zelora-prose ul {
+  list-style-type: disc;
+}
+
+.zelora-prose ol {
+  list-style-type: decimal;
+}
+
+.zelora-prose li {
+  margin-bottom: 0.25rem;
+  line-height: 1.6;
+}
+
+.zelora-prose h1,
+.zelora-prose h2,
+.zelora-prose h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  margin-top: 1.05rem;
+  margin-bottom: 0.45rem;
+  letter-spacing: -0.015em;
+}
+
+.zelora-prose h1 {
+  font-size: 1.1875rem;
+}
+
+.zelora-prose h2 {
+  font-size: 1.0625rem;
+}
+
+.zelora-prose h3 {
+  font-size: 0.96875rem;
+}
+
+.zelora-prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.75rem;
+}
+
+.zelora-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.zelora-prose hr {
+  margin: 1.15rem 0;
+  border: 0;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.zelora-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 0.84375rem;
+}
+
+.zelora-prose th,
+.zelora-prose td {
+  padding: 0.6rem 0.85rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  text-align: left;
+  vertical-align: top;
+}
+
+.zelora-prose tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.zelora-prose th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Smoothly animate bottom composer safe-area dock when mobile soft keyboard opens/closes */
+.zelora-safe-bottom {
+  transition: padding-bottom 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.zelora-keyboard-open .zelora-safe-bottom {
+  padding-bottom: 0.5rem !important;
+}
+
+/* Smooth GPU-compositor shimmer for live AI thinking / working status text */
+@keyframes zelora-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -200% 50%;
+  }
+}
+
+@keyframes zelora-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.zelora-text-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #6b6b6b 0%,
+    #6b6b6b 36%,
+    #0d0d0d 50%,
+    #6b6b6b 64%,
+    #6b6b6b 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: zelora-shimmer 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.dark .zelora-text-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #8e8e93 0%,
+    #8e8e93 36%,
+    #ffffff 50%,
+    #8e8e93 64%,
+    #8e8e93 100%
+  );
+}
+
+.zelora-spinner-ring {
+  border-radius: 9999px;
+  border: 1.5px solid transparent;
+  border-top-color: #2563eb;
+  border-right-color: rgba(37, 99, 235, 0.35);
+  animation: zelora-spin 0.9s linear infinite;
+  will-change: transform;
+}
+
+.dark .zelora-spinner-ring {
+  border-top-color: #7ab3ff;
+  border-right-color: rgba(122, 179, 255, 0.3);
+}
+
+/* Offscreen layout skipping for long chat threads to guarantee 60fps scrolling */
+.zelora-chat-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .zelora-text-shimmer {
+    animation: none;
+    background-image: none;
+    color: #5c5c5c;
+  }
+
+  .dark .zelora-text-shimmer {
+    color: #b4b4b8;
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "packageId": "com.sostaai.app",
+  "host": "ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app",
+  "name": "SostaAI",
+  "launcherName": "SostaAI",
+  "display": "standalone",
+  "themeColor": "#FFFFFF",
+  "themeColorDark": "#212121",
+  "navigationColor": "#FFFFFF",
+  "navigationColorDark": "#212121",
+  "navigationDividerColor": "#E5E5E5",
+  "navigationDividerColorDark": "#2F2F2F",
+  "backgroundColor": "#FFFFFF",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-maskable-512x512.png",
+  "monochromeIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png",
+  "splashScreenFadeOutDuration": 280,
+  "signingKey": {
+    "path": "./sostaai-release.keystore",
+    "alias": "sostaai-upload"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "New Chat",
+      "shortName": "Chat",
+      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=chat",
+      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Image Studio",
+      "shortName": "Images",
+      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=images",
+      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Video Studio",
+      "shortName": "Videos",
+      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=videos",
+      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "playBilling": {
+      "enabled": false
+    }
+  },
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/",
+  "minSdkVersion": 23,
+  "orientation": "portrait",
+  "fingerprints": [],
+  "additionalTrustedOrigins": [],
+  "retainedBundles": [],
+  "appVersion": "1"
+}
