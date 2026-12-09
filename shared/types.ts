@@ -75,6 +75,18 @@ export interface Conversation {
   messageCount?: number;
 }
 
+export interface GeneratedMediaItem {
+  id: string;
+  kind: 'image' | 'video';
+  url: string;
+  prompt: string;
+  revisedPrompt?: string | null;
+  aspectRatio?: string;
+  duration?: string;
+  modelId?: string;
+  modelName?: string;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -86,6 +98,7 @@ export interface ChatMessage {
   outputTokens: number;
   creditsCharged: number;
   agentSteps?: AgentStepEvent[];
+  generatedMedia?: GeneratedMediaItem[];
   createdAt: string;
 }
 

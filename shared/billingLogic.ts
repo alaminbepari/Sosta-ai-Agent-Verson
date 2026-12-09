@@ -727,7 +727,9 @@ export function parseFriendlyProviderError(rawInput: unknown, context: 'chat' | 
   }
 
   if (
+    errorCode === 402 ||
     lower.includes('requires more credits') ||
+    lower.includes('exceed your available credits') ||
     lower.includes('fewer max_tokens') ||
     lower.includes("key's monthly limit") ||
     lower.includes('insufficient credits') ||

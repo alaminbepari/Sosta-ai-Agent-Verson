@@ -1,6 +1,6 @@
-export const DEFAULT_ANDROID_PACKAGE_NAME = 'com.zelora.ai';
+export const DEFAULT_ANDROID_PACKAGE_NAME = 'com.sostaai.app';
 export const DEFAULT_ANDROID_SHA256_FINGERPRINTS = [
-  '6F:59:93:99:5C:51:8E:34:79:35:41:02:D7:AB:AB:44:40:0D:E6:54:E9:F6:EA:DC:E0:BA:E7:39:D4:47:5A:7C',
+  'BC:E7:B0:E0:F6:6C:84:C1:A1:77:4F:7F:57:A3:01:C0:27:76:87:F3:E7:FD:F9:DB:DC:C4:F5:DC:43:AA:BE:6C',
 ] as const;
 
 export interface AssetLinksEntry {

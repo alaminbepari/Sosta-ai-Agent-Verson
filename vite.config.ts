@@ -5,6 +5,7 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {SOSTAAI_WEB_MANIFEST} from './shared/pwaManifest.ts';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -29,85 +30,7 @@ export default defineConfig(() => {
           'pwa-icon-1024x1024.png',
           'pwa-maskable-512x512.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'SostaAI',
-          short_name: 'SostaAI',
-          description:
-            'SostaAI — Affordable all-in-one AI workspace for multi-model chat, writing, coding, Image Studio, and Video Studio.',
-          lang: 'en',
-          dir: 'ltr',
-          theme_color: '#ffffff',
-          background_color: '#ffffff',
-          display: 'standalone',
-          display_override: ['standalone', 'minimal-ui'],
-          orientation: 'portrait-primary',
-          start_url: '/',
-          scope: '/',
-          prefer_related_applications: false,
-          categories: ['productivity', 'utilities'],
-          launch_handler: {
-            client_mode: ['navigate-existing', 'auto'],
-          },
-          share_target: {
-            action: '/?share=1',
-            method: 'GET',
-            params: {
-              title: 'title',
-              text: 'text',
-              url: 'url',
-            },
-          },
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-icon-1024x1024.png',
-              sizes: '1024x1024',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-          shortcuts: [
-            {
-              name: 'New Chat',
-              short_name: 'Chat',
-              description: 'Start a fresh multi-model AI conversation',
-              url: '/?view=chat',
-              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
-            },
-            {
-              name: 'Image Studio',
-              short_name: 'Images',
-              description: 'Generate and edit studio visuals',
-              url: '/?view=images',
-              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
-            },
-            {
-              name: 'Video Studio',
-              short_name: 'Videos',
-              description: 'Generate cinematic AI videos',
-              url: '/?view=videos',
-              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
-            },
-          ],
-        } as Record<string, unknown>,
+        manifest: false,
         workbox: {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
@@ -169,8 +92,15 @@ export default defineConfig(() => {
           const distDir = path.resolve(rootDir, 'dist');
           const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.resolve(distDir, 'manifest.webmanifest'),
+              `${JSON.stringify(SOSTAAI_WEB_MANIFEST, null, 2)}\n`,
+              'utf8'
+            );
+            if (fs.existsSync(srcAssets)) {
+              fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            }
           }
         },
       },

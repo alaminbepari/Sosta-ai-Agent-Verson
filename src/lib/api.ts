@@ -10,6 +10,7 @@ import type {
   Conversation,
   CreditTransactionRecord,
   GatewayStatusInfo,
+  GeneratedMediaItem,
   ImageAspectRatio,
   ImageResolution,
   ManualPaymentConfig,
@@ -31,6 +32,7 @@ import type {
   AgentStepEvent,
   CodingAgentMode,
 } from '../../shared/agentPipeline';
+import type { UnifiedCapabilityMode } from '../../shared/unifiedChatIntent';
 import {
   formatProxyRecoveryError,
   shouldRetryRedirectedMutation,
@@ -1070,6 +1072,7 @@ export interface StreamChatCallbacks {
   }) => void;
   onAgentStage?: (stage: AgentStageEvent) => void;
   onAgentStep?: (step: AgentStepEvent) => void;
+  onMedia?: (media: GeneratedMediaItem) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     conversationId: string;
@@ -1080,6 +1083,7 @@ export interface StreamChatCallbacks {
     creditsBalance: number;
     latencyMs: number;
     agentSteps?: AgentStepEvent[];
+    generatedMedia?: GeneratedMediaItem[];
   }) => void;
   onError: (message: string) => void;
 }
@@ -1091,6 +1095,7 @@ export async function streamChatRequest(
     modelId: string;
     mode: WorkspaceMode;
     agentMode?: CodingAgentMode;
+    capability?: UnifiedCapabilityMode;
     agentEnabled?: boolean;
     webSearchEnabled?: boolean;
     content: string;
@@ -1195,6 +1200,8 @@ export async function streamChatRequest(
             callbacks.onAgentStage?.(parsed as AgentStageEvent);
           } else if (currentEvent === 'agent_step') {
             callbacks.onAgentStep?.(parsed as AgentStepEvent);
+          } else if (currentEvent === 'media') {
+            callbacks.onMedia?.(parsed as GeneratedMediaItem);
           } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {
@@ -1213,6 +1220,7 @@ export async function streamChatRequest(
 export interface GuestStreamCallbacks {
   onAgentStage?: (stage: AgentStageEvent) => void;
   onAgentStep?: (step: AgentStepEvent) => void;
+  onMedia?: (media: GeneratedMediaItem) => void;
   onChunk: (deltaText: string) => void;
   onDone: (summary: {
     assistantMessageId: string;
@@ -1236,6 +1244,7 @@ export async function streamGuestChatRequest(
     autoMode?: boolean;
     mode: 'chat' | 'writing' | 'coding';
     agentMode?: CodingAgentMode;
+    capability?: UnifiedCapabilityMode;
     agentEnabled?: boolean;
     webSearchEnabled?: boolean;
     modeOptions?: Record<string, string>;
@@ -1345,6 +1354,8 @@ export async function streamGuestChatRequest(
             callbacks.onAgentStage?.(parsed as AgentStageEvent);
           } else if (currentEvent === 'agent_step') {
             callbacks.onAgentStep?.(parsed as AgentStepEvent);
+          } else if (currentEvent === 'media') {
+            callbacks.onMedia?.(parsed as GeneratedMediaItem);
           } else if (currentEvent === 'chunk') {
             callbacks.onChunk(parsed.text || '');
           } else if (currentEvent === 'done') {

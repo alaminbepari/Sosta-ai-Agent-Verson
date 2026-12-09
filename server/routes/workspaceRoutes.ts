@@ -23,9 +23,13 @@ import type {
   AttachmentPayload,
   ChatMessage,
   Conversation,
+  GeneratedMediaItem,
   MediaGalleryItem,
   SubscriptionPlanRecord,
 } from '../../shared/types';
+import { detectUnifiedChatIntent } from '../../shared/unifiedChatIntent';
+import { detectAutoWebResearch } from '../../shared/autoWebIntent';
+import { executeUnifiedChatMediaGeneration } from '../unifiedMediaRouter';
 import {
   buildManualGatewaySessionKey,
   calculateManualBdtAmount,
@@ -515,6 +519,7 @@ const guestStreamSchema = z.object({
   autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding']).default('chat'),
   agentMode: z.enum(['single', 'trio']).optional(),
+  capability: z.enum(['auto', 'coding', 'image', 'video']).optional(),
   agentEnabled: z.boolean().optional(),
   webSearchEnabled: z.boolean().optional(),
   modeOptions: z.record(z.string(), z.string()).optional(),
@@ -638,7 +643,18 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   // Zero-Cost AI Smart Brain: pick economical model, dynamic output budget, history window & cache eligibility
   let effectiveModelRow = modelRow;
   let model = requestedModel;
-  const isGuestTrio = parsed.data.mode === 'coding' && parsed.data.agentMode === 'trio';
+  const guestHasExistingCoding = (parsed.data.history ?? []).some(
+    (h) => h.role === 'assistant' && /```[a-z0-9_-]+:[^\s]+/i.test(h.content)
+  );
+  const guestIntent = detectUnifiedChatIntent({
+    prompt: parsed.data.content,
+    mode: parsed.data.mode,
+    capabilityOverride: parsed.data.capability,
+    hasExistingCodingArtifacts: guestHasExistingCoding,
+  });
+  const effectiveGuestMode: 'chat' | 'writing' | 'coding' =
+    guestIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
+  const isGuestTrio = effectiveGuestMode === 'coding' && parsed.data.agentMode === 'trio';
   const guestCandidateRows =
     (parsed.data.autoMode && runtime.smartBrainMode !== 'off') || isGuestTrio
       ? (db
@@ -670,7 +686,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     autoMode: Boolean(parsed.data.autoMode),
     routingMode: runtime.smartBrainMode,
     content: parsed.data.content,
-    mode: parsed.data.mode,
+    mode: effectiveGuestMode,
     isVoiceMode: Boolean(parsed.data.isVoiceMode),
     historyLength: (parsed.data.history ?? []).length,
   });
@@ -703,7 +719,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
 
   const startedAt = Date.now();
   const systemInstruction = composeSystemInstruction(
-    parsed.data.mode,
+    effectiveGuestMode,
     parsed.data.modeOptions,
     Boolean(parsed.data.isVoiceMode)
   );
@@ -728,11 +744,33 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   });
 
   try {
+    if (guestIntent.kind === 'image' || guestIntent.kind === 'video') {
+      const signInMsg =
+        guestIntent.kind === 'image'
+          ? 'Inline **Image Generation** inside SostaAI Chat requires a free signed-in account so your generated images can be saved to your Library. Click **Sign up for free** or **Log in** at the top right, then ask again right here!'
+          : 'Inline **Video Generation** inside SostaAI Chat requires a signed-in account so your generated videos can be saved to your Library. Click **Sign up for free** or **Log in** at the top right, then ask again right here!';
+      sendEvent('chunk', { text: signInMsg });
+      const newUsedCount = incrementGuestChatCount(keys);
+      const updatedQuota = evaluateGuestChatQuota(newUsedCount, activeGuestLimit);
+      sendEvent('done', {
+        assistantMessageId: 'guest-msg-' + crypto.randomUUID(),
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: Date.now() - startedAt,
+        agentSteps: [],
+        ...updatedQuota,
+      });
+      res.end();
+      return;
+    }
+
+    const guestAutoWeb =
+      effectiveGuestMode === 'chat' && detectAutoWebResearch(parsed.data.content);
     const guestAgentActive =
-      parsed.data.mode === 'coding'
+      effectiveGuestMode === 'coding'
         ? parsed.data.agentEnabled !== false
-        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled);
-    const guestWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled);
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || guestAutoWeb);
+    const guestWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || guestAutoWeb);
 
     if (guestBrain.instantReply && !guestAgentActive) {
       sendEvent('chunk', { text: guestBrain.instantReply });
@@ -753,7 +791,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       guestBrain.cacheEligible && !guestWebTools
         ? getSmartBrainCachedReply({
             modelId: model.id,
-            mode: parsed.data.mode,
+            mode: effectiveGuestMode,
             prompt: parsed.data.content,
           })
         : null;
@@ -810,7 +848,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       });
     } else if (guestAgentActive) {
       const agentRes = await runAgenticLoop({
-        mode: parsed.data.mode,
+        mode: effectiveGuestMode,
         model,
         baseUrl: String(effectiveModelRow.base_url),
         envKeyName: String(effectiveModelRow.env_key_name),
@@ -835,14 +873,14 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       };
     } else {
       const guestMaxOutput =
-        parsed.data.mode === 'coding'
+        effectiveGuestMode === 'coding'
           ? Math.min(
               Number(effectiveModelRow.max_output_tokens ?? 8192),
               Math.max(4096, guestBrain.maxOutputTokens)
             )
           : guestBrain.maxOutputTokens;
       const guestReasoning =
-        parsed.data.mode === 'coding'
+        effectiveGuestMode === 'coding'
           ? 'low'
           : runtime.smartBrainMode !== 'off'
           ? guestBrain.reasoningEffort
@@ -868,7 +906,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       setSmartBrainCachedReply({
         modelId: model.id,
         modelName: model.displayName,
-        mode: parsed.data.mode,
+        mode: effectiveGuestMode,
         prompt: parsed.data.content,
         fullText: result.fullText,
         inputTokens: result.inputTokens,
@@ -1111,6 +1149,14 @@ workspaceRouter.get('/conversations/:id', requireAuth, (req, res) => {
         return [];
       }
     })(),
+    generatedMedia: (() => {
+      try {
+        const parsedMedia = JSON.parse(String(m.generated_media_json || '[]'));
+        return Array.isArray(parsedMedia) ? parsedMedia : [];
+      } catch {
+        return [];
+      }
+    })(),
     createdAt: String(m.created_at),
   }));
 
@@ -1248,6 +1294,7 @@ const streamChatSchema = z.object({
   autoMode: z.boolean().optional(),
   mode: z.enum(['chat', 'writing', 'coding', 'file']).default('chat'),
   agentMode: z.enum(['single', 'trio']).optional(),
+  capability: z.enum(['auto', 'coding', 'image', 'video']).optional(),
   agentEnabled: z.boolean().optional(),
   webSearchEnabled: z.boolean().optional(),
   content: z.string().min(1).max(120_000),
@@ -1478,7 +1525,21 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   let effectiveModelRow = modelRow;
   let effectiveModel = model;
 
-  const isAuthTrio = parsed.data.mode === 'coding' && parsed.data.agentMode === 'trio';
+  const hasWorkspaceDbFiles = Boolean(
+    db.prepare('SELECT 1 FROM workspace_files WHERE conversation_id = ? LIMIT 1').get(conversationId)
+  );
+  const hasCodingHistory =
+    hasWorkspaceDbFiles ||
+    historyRows.some((m) => m.role === 'assistant' && /```[a-z0-9_-]+:[^\s]+/i.test(m.content));
+  const authIntent = detectUnifiedChatIntent({
+    prompt: parsed.data.content,
+    mode: parsed.data.mode,
+    capabilityOverride: parsed.data.capability,
+    hasExistingCodingArtifacts: hasCodingHistory,
+  });
+  const effectiveAuthMode = authIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
+
+  const isAuthTrio = effectiveAuthMode === 'coding' && parsed.data.agentMode === 'trio';
   const candidateModelRows =
     (parsed.data.autoMode && runtimeCfg.smartBrainMode !== 'off') || isAuthTrio
       ? (db
@@ -1505,7 +1566,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     autoMode: Boolean(parsed.data.autoMode),
     routingMode: runtimeCfg.smartBrainMode,
     content: parsed.data.content,
-    mode: parsed.data.mode,
+    mode: effectiveAuthMode,
     hasAttachments: attachments.length > 0,
     hasImageAttachment,
     isVoiceMode: Boolean(parsed.data.isVoiceMode),
@@ -1551,7 +1612,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
 
   const startedAt = Date.now();
   const systemInstruction = composeSystemInstruction(
-    parsed.data.mode,
+    effectiveAuthMode,
     parsed.data.modeOptions,
     Boolean(parsed.data.isVoiceMode)
   );
@@ -1564,17 +1625,104 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   });
 
   try {
+    if (authIntent.kind === 'image' || authIntent.kind === 'video') {
+      if (authIntent.kind === 'image' && !runtimeCfg.imageStudioEnabled && req.authUser?.role !== 'admin') {
+        throw new Error('Image Studio is currently disabled by the administrator.');
+      }
+      if (authIntent.kind === 'video' && !runtimeCfg.videoStudioEnabled && req.authUser?.role !== 'admin') {
+        throw new Error('Video Studio is currently disabled by the administrator.');
+      }
+
+      const mediaRes = await executeUnifiedChatMediaGeneration({
+        kind: authIntent.kind,
+        userId,
+        plan,
+        prompt: parsed.data.content,
+        attachments,
+        imageAspectRatio: authIntent.imageAspectRatio,
+        videoAspectRatio: authIntent.videoAspectRatio,
+        videoDuration: authIntent.videoDuration,
+        alreadyReservedCredits: minRequiredCredits,
+        reservationKey,
+        idempotencyKey,
+        signal: abortController.signal,
+        mapModel: mapModelRow,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+      });
+
+      sendEvent('media', mediaRes.mediaItem);
+      sendEvent('chunk', { text: mediaRes.proseSummary });
+
+      const latencyMs = Date.now() - startedAt;
+      const assistantMsgId = 'msg-' + crypto.randomUUID();
+      const completedIso = new Date().toISOString();
+      const generatedMediaList: GeneratedMediaItem[] = [mediaRes.mediaItem];
+
+      db.prepare(`
+        INSERT INTO messages (
+          id, conversation_id, role, content, model_id, attachments_json,
+          input_tokens, output_tokens, credits_charged, agent_steps_json, generated_media_json, created_at
+        ) VALUES (?, ?, 'assistant', ?, ?, '[]', 0, 0, ?, ?, ?, ?)
+      `).run(
+        assistantMsgId,
+        conversationId,
+        mediaRes.proseSummary,
+        mediaRes.model.id,
+        mediaRes.creditsUsed,
+        JSON.stringify(mediaRes.steps),
+        JSON.stringify(generatedMediaList),
+        completedIso
+      );
+      db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(completedIso, conversationId);
+      db.prepare(`
+        INSERT OR IGNORE INTO usage_logs (
+          id, user_id, conversation_id, model_id, provider_slug, mode,
+          input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
+          status, error_message, idempotency_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+      `).run(
+        'usg-' + crypto.randomUUID(),
+        userId,
+        conversationId,
+        mediaRes.model.id,
+        mediaRes.model.providerSlug,
+        authIntent.kind,
+        estimateTokenCount(parsed.data.content),
+        mediaRes.creditsUsed,
+        mediaRes.providerCostUsd,
+        latencyMs,
+        idempotencyKey,
+        completedIso
+      );
+
+      sendEvent('done', {
+        conversationId,
+        assistantMessageId: assistantMsgId,
+        inputTokens: 0,
+        outputTokens: 0,
+        creditsUsed: mediaRes.creditsUsed,
+        creditsBalance: mediaRes.creditsBalance,
+        latencyMs,
+        agentSteps: mediaRes.steps,
+        generatedMedia: generatedMediaList,
+      });
+      res.end();
+      return;
+    }
+
+    const authAutoWeb =
+      effectiveAuthMode === 'chat' && detectAutoWebResearch(parsed.data.content);
     const authAgentActive =
-      parsed.data.mode === 'coding'
+      effectiveAuthMode === 'coding'
         ? parsed.data.agentEnabled !== false
-        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled);
-    const authWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled);
+        : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || authAutoWeb);
+    const authWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb);
 
     const cachedReply =
       !brain.instantReply && brain.cacheEligible && !authWebTools
         ? getSmartBrainCachedReply({
             modelId: effectiveModel.id,
-            mode: parsed.data.mode,
+            mode: effectiveAuthMode,
             prompt: parsed.data.content,
           })
         : null;
@@ -1643,7 +1791,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     } else if (authAgentActive) {
       const agentRes = await runAgenticLoop({
         conversationId,
-        mode: parsed.data.mode,
+        mode: effectiveAuthMode,
         model: effectiveModel,
         baseUrl: String(effectiveModelRow.base_url),
         envKeyName: String(effectiveModelRow.env_key_name),
@@ -1667,17 +1815,17 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         ...agentRes,
         agentSteps: agentRes.steps,
       };
-      smartBrainLogReason = parsed.data.mode === 'coding' ? 'coding-agentic-loop' : 'agentic-tools';
+      smartBrainLogReason = effectiveAuthMode === 'coding' ? 'coding-agentic-loop' : 'agentic-tools';
     } else {
       const singleMaxOutput =
-        parsed.data.mode === 'coding'
+        effectiveAuthMode === 'coding'
           ? Math.min(
               Number(effectiveModelRow.max_output_tokens ?? 8192),
               Math.max(4096, brain.maxOutputTokens)
             )
           : brain.maxOutputTokens;
       const singleReasoning =
-        parsed.data.mode === 'coding'
+        effectiveAuthMode === 'coding'
           ? 'low'
           : runtimeCfg.smartBrainMode !== 'off'
           ? brain.reasoningEffort
@@ -1701,7 +1849,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         setSmartBrainCachedReply({
           modelId: effectiveModel.id,
           modelName: effectiveModel.displayName,
-          mode: parsed.data.mode,
+          mode: effectiveAuthMode,
           prompt: parsed.data.content,
           fullText: result.fullText,
           inputTokens: result.inputTokens,

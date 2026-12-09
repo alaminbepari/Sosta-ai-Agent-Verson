@@ -154,6 +154,7 @@ export function initDatabase(): void {
       output_tokens INTEGER NOT NULL DEFAULT 0,
       credits_charged INTEGER NOT NULL DEFAULT 0,
       agent_steps_json TEXT NOT NULL DEFAULT '[]',
+      generated_media_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at ASC);
@@ -360,6 +361,9 @@ export function initDatabase(): void {
   const msgColNames = new Set(msgCols.map((c) => c.name));
   if (!msgColNames.has('agent_steps_json')) {
     db.exec("ALTER TABLE messages ADD COLUMN agent_steps_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!msgColNames.has('generated_media_json')) {
+    db.exec("ALTER TABLE messages ADD COLUMN generated_media_json TEXT NOT NULL DEFAULT '[]';");
   }
 
   seedInitialCatalog();

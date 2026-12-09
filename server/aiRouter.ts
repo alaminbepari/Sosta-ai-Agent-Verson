@@ -481,14 +481,14 @@ async function streamOpenAICompatible(
 
   // If OpenRouter rejects with 402 due to max_tokens exceeding remaining credit budget,
   // automatically retry once with the safe affordable token budget.
-  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
+  for (let creditRetry = 0; creditRetry < 3 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
     const errText = await response.text().catch(() => '');
     const affordableBudget = parseOpenRouterAffordableTokens(errText);
     const nextCap =
       affordableBudget && affordableBudget < currentMaxTokens
         ? affordableBudget
-        : currentMaxTokens > 1024
-        ? Math.max(1024, Math.floor(currentMaxTokens / 2))
+        : currentMaxTokens > 384
+        ? Math.max(384, Math.floor(currentMaxTokens / 2))
         : null;
     if (nextCap && nextCap < currentMaxTokens) {
       currentMaxTokens = nextCap;
@@ -1800,14 +1800,14 @@ async function completeOpenAiWithTools(
     }
   }
 
-  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
+  for (let creditRetry = 0; creditRetry < 3 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
     const errText = await response.text().catch(() => '');
     const affordable = parseOpenRouterAffordableTokens(errText);
     const nextCap =
       affordable && affordable < maxTokens
         ? affordable
-        : maxTokens > 1024
-        ? Math.max(1024, Math.floor(maxTokens / 2))
+        : maxTokens > 384
+        ? Math.max(384, Math.floor(maxTokens / 2))
         : null;
     if (nextCap && nextCap < maxTokens) {
       maxTokens = nextCap;
