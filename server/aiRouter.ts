@@ -165,10 +165,11 @@ export function buildModeSystemInstruction(
   }`.trim();
 
   if (mode === 'writing') {
-    const tone = modeOptions?.tone || 'Executive & Clear';
-    const format = modeOptions?.format || 'Article / Essay';
-    const audience = modeOptions?.audience || 'General Professionals';
-    return `${base} You are operating in AI Writing mode. Adopt a "${tone}" tone, structure the output as a "${format}", and tailor clarity and vocabulary for "${audience}".`;
+    const customHints =
+      modeOptions?.tone || modeOptions?.format || modeOptions?.audience
+        ? ` Preferred style hints — tone: "${modeOptions?.tone || 'Executive & Clear'}", format: "${modeOptions?.format || 'Article / Essay'}", audience: "${modeOptions?.audience || 'General Readers'}".`
+        : '';
+    return `${base} You are operating in AI Writing Agent mode as an expert editor, copywriter, and technical author. Automatically infer the optimal tone, structure, headings, and reading level from the user's request.${customHints} Write crisp, persuasive, well-organized, grammatically spotless prose in the user's detected language with zero filler or fluff.`;
   }
   if (mode === 'coding') {
     const language = modeOptions?.language?.trim();

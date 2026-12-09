@@ -114,7 +114,7 @@ export function FlowStudio({
           </span>
           <div className="min-w-0">
             <p className="text-[12.5px] font-semibold text-[#0D0D0D] dark:text-white leading-none">
-              Flow Studio
+              Media Studio
             </p>
             <p className="text-[11px] text-[#6B6B6B] dark:text-[#A1A1AA] mt-0.5 truncate">
               Image &amp; Video creation workspace
@@ -124,7 +124,7 @@ export function FlowStudio({
 
         <div
           role="tablist"
-          aria-label="Flow Studio mode"
+          aria-label="Media Studio mode"
           data-testid="flow-studio-tabs"
           className="inline-flex items-center p-1 rounded-full border border-[#E2E2E2] dark:border-[#36363A] bg-white dark:bg-[#262629] shadow-2xs mx-auto sm:mx-0"
         >

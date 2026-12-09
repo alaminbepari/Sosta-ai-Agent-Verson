@@ -43,6 +43,7 @@ import {
 import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
 import { selectCodingAgentTrio, type AgentStageEvent, type AgentStepEvent } from '../../shared/agentPipeline';
 import { runAgenticLoop } from '../agentEngine';
+import { runWritingAgentPipeline } from '../writingAgent';
 import { runSmartBrainDecision } from '../../shared/smartBrain';
 import { getSmartBrainCachedReply, setSmartBrainCachedReply } from '../smartBrainCache';
 import { buildPreviewSession, getActivePreviewPort } from '../previewRuntime';
@@ -848,6 +849,28 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
         onWorkspaceSync: (ws) => sendEvent('workspace', ws),
         onChunk: (delta) => sendEvent('chunk', { text: delta }),
       });
+    } else if (effectiveGuestMode === 'writing') {
+      const writingRes = await runWritingAgentPipeline({
+        model,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        userPrompt: parsed.data.content,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(2048, guestBrain.maxOutputTokens)
+        ),
+        enableWebTools: guestWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...writingRes,
+        agentSteps: writingRes.steps,
+      };
     } else if (guestAgentActive) {
       const agentRes = await runAgenticLoop({
         mode: effectiveGuestMode,
@@ -1792,6 +1815,29 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       });
       result = trioRes;
       smartBrainLogReason = 'coding-agent-trio';
+    } else if (effectiveAuthMode === 'writing') {
+      const writingRes = await runWritingAgentPipeline({
+        model: effectiveModel,
+        baseUrl: String(effectiveModelRow.base_url),
+        envKeyName: String(effectiveModelRow.env_key_name),
+        maxRetries: Number(effectiveModelRow.max_retries ?? 2),
+        historyMessages: routerMessages,
+        userPrompt: parsed.data.content,
+        baseSystemInstruction: systemInstruction,
+        maxOutputTokens: Math.min(
+          Number(effectiveModelRow.max_output_tokens ?? 8192),
+          Math.max(2048, brain.maxOutputTokens)
+        ),
+        enableWebTools: authWebTools,
+        signal: abortController.signal,
+        onAgentStep: (ev) => sendEvent('agent_step', ev),
+        onChunk: (delta) => sendEvent('chunk', { text: delta }),
+      });
+      result = {
+        ...writingRes,
+        agentSteps: writingRes.steps,
+      };
+      smartBrainLogReason = 'writing-agent-pipeline';
     } else if (authAgentActive) {
       const agentRes = await runAgenticLoop({
         conversationId,

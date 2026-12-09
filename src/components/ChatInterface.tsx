@@ -86,7 +86,6 @@ import {
 } from '../lib/providerFamilyUtils';
 import { ChatMessageRow } from './ChatMessageRow';
 import { CodingArtifactCanvas } from './CodingArtifactCanvas';
-import { CustomSelectDropdown } from './CustomSelectDropdown';
 import { InlineDictationBar } from './InlineDictationBar';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
@@ -319,9 +318,6 @@ export function ChatInterface({
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   // Mode-specific controls
-  const [writingTone, setWritingTone] = useState('Executive & Clear');
-  const [writingFormat, setWritingFormat] = useState('Article / Memo');
-  const [writingAudience, setWritingAudience] = useState('General Readers');
   const [codingAgentMode, setCodingAgentMode] = useState<CodingAgentMode>('trio');
   const [agentStages, setAgentStages] = useState<AgentStageEvent[]>([]);
   const [agentSteps, setAgentSteps] = useState<AgentStepEvent[]>([]);
@@ -761,12 +757,7 @@ export function ChatInterface({
     setLatestVoiceReply({ id: voiceReplyCounterRef.current, text: rawText });
   };
 
-  const getModeOptions = (): Record<string, string> | undefined => {
-    if (mode === 'writing') {
-      return { tone: writingTone, format: writingFormat, audience: writingAudience };
-    }
-    return undefined;
-  };
+  const getModeOptions = (): Record<string, string> | undefined => undefined;
 
   const handleModelChange = (nextModelId: string) => {
     setIsAutoModelMode(false);
@@ -1766,22 +1757,8 @@ export function ChatInterface({
                           className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
                         >
                           <Code2 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                          <span>AI Coding</span>
+                          <span>Code Studio</span>
                         </button>
-                        {fileUploadEnabled && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setAttachMenuOpen(false);
-                              onNavigateSection?.('file');
-                            }}
-                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13.5px] text-[#0D0D0D] dark:text-[#ECECEC] hover:bg-[#F3F3F3] dark:hover:bg-[#333333] transition-colors text-left"
-                          >
-                            <FileText className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA] shrink-0" />
-                            <span>Analyze document</span>
-                          </button>
-                        )}
                       </motion.div>
                     )}
                   </AnimatePresence>
@@ -2113,63 +2090,6 @@ export function ChatInterface({
           )}
         </div>
       </header>
-
-      {/* Compact Mode-Specific Controls for Writing only (Coding uses clean GPT-style Canvas) */}
-      {mode === 'writing' && (
-        <div
-          data-testid="mode-controls-bar"
-          className="shrink-0 w-full max-w-full overflow-x-auto px-3 sm:px-5 py-2 border-y border-[#EFEFEF] dark:border-[#2E2E2E] bg-[#FAFAFA] dark:bg-[#1B1B1B] flex items-center justify-start sm:justify-center gap-2.5 sm:gap-4 text-xs"
-        >
-          <div className="flex items-center gap-1.5 shrink-0">
-            <label htmlFor="writing-tone" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-              Tone
-            </label>
-            <CustomSelectDropdown
-              id="writing-tone"
-              variant="compact"
-              ariaLabel="Writing tone"
-              value={writingTone}
-              onChange={setWritingTone}
-              options={[
-                { value: 'Executive & Clear', label: 'Executive & Clear' },
-                { value: 'Technical & Analytical', label: 'Technical & Analytical' },
-                { value: 'Persuasive & Concise', label: 'Persuasive & Concise' },
-                { value: 'Academic & Formal', label: 'Academic & Formal' },
-              ]}
-            />
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <label htmlFor="writing-format" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-              Format
-            </label>
-            <CustomSelectDropdown
-              id="writing-format"
-              variant="compact"
-              ariaLabel="Writing format"
-              value={writingFormat}
-              onChange={setWritingFormat}
-              options={[
-                { value: 'Article / Memo', label: 'Article / Memo' },
-                { value: 'Product Specification', label: 'Product Specification' },
-                { value: 'Email Sequence', label: 'Email Sequence' },
-                { value: 'Release Notes', label: 'Release Notes' },
-              ]}
-            />
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <label htmlFor="writing-audience" className="text-[#6B6B6B] dark:text-[#A1A1AA] whitespace-nowrap">
-              Audience
-            </label>
-            <input
-              id="writing-audience"
-              type="text"
-              value={writingAudience}
-              onChange={(e) => setWritingAudience(e.target.value)}
-              className="w-32 sm:w-36 min-h-[32px] rounded-lg border border-[#E0E0E0] dark:border-[#383838] bg-white dark:bg-[#262626] px-2.5 py-1 text-[13px] sm:text-xs text-[#0D0D0D] dark:text-[#ECECEC]"
-            />
-          </div>
-        </div>
-      )}
 
       {/* Main Chat Canvas: Mobile thumb-zone bottom composer + Desktop balanced center canvas */}
       {isEmpty ? (

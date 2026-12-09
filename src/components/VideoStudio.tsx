@@ -180,7 +180,7 @@ export function VideoStudio({
     if (!prompt.trim() && pendingStartFrame.prompt) {
       setPrompt(pendingStartFrame.prompt);
     }
-    setStatusNotice('Loaded image from Flow Studio as your Start Frame.');
+    setStatusNotice('Loaded image from Media Studio as your Start Frame.');
     scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     onPendingStartFrameConsumed?.();
   }, [pendingStartFrame, prompt, onPendingStartFrameConsumed]);

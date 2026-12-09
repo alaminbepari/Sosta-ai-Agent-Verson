@@ -4,10 +4,10 @@ import {
   BarChart3,
   Bookmark,
   Check,
+  ChevronDown,
   Clapperboard,
   Code2,
   CreditCard,
-  FileText,
   Folder,
   FolderPlus,
   Image as ImageIcon,
@@ -206,6 +206,7 @@ export function UserWorkspace({
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectsOpen, setProjectsOpen] = useState(true);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
 
@@ -614,13 +615,11 @@ export function UserWorkspace({
   const handleSelectNav = (target: WorkspaceSection) => {
     if (isGuest && target !== 'chat' && target !== 'settings' && target !== 'subscription') {
       const featureLabels: Partial<Record<WorkspaceSection, string>> = {
-        images: 'Flow Studio (Images & Videos)',
-        videos: 'Flow Studio (Images & Videos)',
+        images: 'Media Studio (Images & Videos)',
+        videos: 'Media Studio (Images & Videos)',
         library: 'Conversation Library',
         writing: 'AI Writing mode',
         coding: 'Code Studio',
-        file: 'File Assistant',
-        explore: 'Explore Models & Studios',
         subscription: 'Plans & Pricing',
         settings: 'Settings',
         usage: 'Usage & Credits',
@@ -962,18 +961,18 @@ export function UserWorkspace({
           {(canUseImages || canUseVideos) &&
             sidebarNavButton(
               canUseImages ? 'images' : 'videos',
-              'Flow Studio',
+              'Media Studio',
               Sparkles,
               () => handleSelectNav(canUseImages ? 'images' : 'videos'),
               section === 'images' || section === 'videos',
               false
             )}
           {sidebarNavButton(
-            'library',
-            'Library',
-            Library,
-            () => handleSelectNav('library'),
-            section === 'library',
+            'coding',
+            'Code Studio',
+            Code2,
+            () => handleSelectNav('coding'),
+            section === 'coding',
             false
           )}
           {sidebarNavButton(
@@ -985,22 +984,13 @@ export function UserWorkspace({
             false
           )}
           {sidebarNavButton(
-            'coding',
-            'Code Studio',
-            Code2,
-            () => handleSelectNav('coding'),
-            section === 'coding',
+            'library',
+            'Library',
+            Library,
+            () => handleSelectNav('library'),
+            section === 'library',
             false
           )}
-          {canUseFiles &&
-            sidebarNavButton(
-              'file',
-              'File Assistant',
-              FileText,
-              () => handleSelectNav('file'),
-              section === 'file',
-              false
-            )}
           {sidebarNavButton(
             'explore',
             'Explore',
@@ -1011,104 +1001,163 @@ export function UserWorkspace({
           )}
         </nav>
 
-        {/* Projects Section */}
+        {/* Responsive Collapsible Projects Section */}
         <div className="mt-4">
-          <div className="px-3 pb-1 flex items-center justify-between">
-            <span className="text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A]">
-              Projects
-            </span>
+          <div className="px-2 pb-1 flex items-center justify-between gap-1">
             <button
               type="button"
-              onClick={() => setCreatingProject((prev) => !prev)}
-              aria-label="New project"
-              className="p-1 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white transition-colors"
+              onClick={() => setProjectsOpen((prev) => !prev)}
+              aria-expanded={projectsOpen}
+              className="flex-1 min-w-0 inline-flex items-center gap-1.5 px-1.5 py-1 rounded-lg text-[12.5px] font-medium text-[#6B6B6B] dark:text-[#9A9A9A] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF]/60 dark:hover:bg-[#262626]/70 transition-colors text-left"
             >
-              <FolderPlus className="w-3.5 h-3.5" />
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                  projectsOpen ? '' : '-rotate-90'
+                }`}
+              />
+              <span className="truncate">Projects</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setProjectsOpen(true);
+                setCreatingProject((prev) => {
+                  if (prev) setNewProjectName('');
+                  return !prev;
+                });
+              }}
+              aria-label={creatingProject ? 'Close new project form' : 'New project'}
+              aria-expanded={creatingProject}
+              className="p-1.5 rounded-lg text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors shrink-0"
+            >
+              {creatingProject ? (
+                <X className="w-3.5 h-3.5" />
+              ) : (
+                <FolderPlus className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
 
           <AnimatePresence initial={false}>
-            {creatingProject && (
-              <motion.form
-                key="sidebar-create-project"
+            {projectsOpen && (
+              <motion.div
+                key="sidebar-projects-body"
                 variants={expandCollapseVariants}
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                onSubmit={handleCreateProject}
-                className="px-2 pb-2"
               >
-                <input
-                  type="text"
-                  autoFocus
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setCreatingProject(false);
-                      setNewProjectName('');
-                    }
-                  }}
-                  placeholder="Project name..."
-                  aria-label="New project name"
-                  className="w-full px-3 py-1.5 rounded-xl text-[16px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
-                />
-              </motion.form>
+                <AnimatePresence initial={false}>
+                  {creatingProject && (
+                    <motion.form
+                      key="sidebar-create-project"
+                      variants={expandCollapseVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                      onSubmit={handleCreateProject}
+                      className="px-2 pb-2"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={newProjectName}
+                          onChange={(e) => setNewProjectName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setCreatingProject(false);
+                              setNewProjectName('');
+                            }
+                          }}
+                          placeholder="Project name..."
+                          aria-label="New project name"
+                          className="min-w-0 flex-1 px-3 py-1.5 rounded-xl text-[14px] sm:text-xs bg-[#F7F7F7] dark:bg-[#212121] border border-[#D4D4D8] dark:border-[#3A3A3A] text-[#0D0D0D] dark:text-[#ECECEC] focus:outline-none focus:border-[#0D0D0D] dark:focus:border-white transition-colors"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save project"
+                          disabled={!newProjectName.trim()}
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] disabled:opacity-40 shrink-0"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatingProject(false);
+                            setNewProjectName('');
+                          }}
+                          aria-label="Cancel new project"
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#737373] hover:text-[#0D0D0D] dark:hover:text-white hover:bg-[#EFEFEF] dark:hover:bg-[#262626] shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </motion.form>
+                  )}
+                </AnimatePresence>
+
+                {projects.length > 0 ? (
+                  <div className="space-y-0.5">
+                    {projects.map((proj) => {
+                      const isSelected = activeProjectId === proj.id;
+                      return (
+                        <div
+                          key={proj.id}
+                          className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
+                            isSelected
+                              ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
+                              : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextId = isSelected ? null : proj.id;
+                              setActiveProjectId(nextId);
+                              if (nextId) {
+                                setActiveConversation(null);
+                                setMessages([]);
+                                setSection('chat');
+                              }
+                              setMobileMenuOpen(false);
+                            }}
+                            className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                          >
+                            <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
+                            <span className="truncate">{proj.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteProject(proj.id)}
+                            aria-label={`Delete project ${proj.name}`}
+                            className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatingProject((prev) => {
+                        if (prev) setNewProjectName('');
+                        return !prev;
+                      });
+                    }}
+                    className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
+                  >
+                    <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
+                    <span>{creatingProject ? 'Close project input' : 'New project'}</span>
+                  </button>
+                )}
+              </motion.div>
             )}
           </AnimatePresence>
-
-          {projects.length > 0 ? (
-            <div className="space-y-0.5">
-              {projects.map((proj) => {
-                const isSelected = activeProjectId === proj.id;
-                return (
-                  <div
-                    key={proj.id}
-                    className={`group flex items-center gap-1 rounded-xl px-3 min-h-[38px] lg:min-h-[36px] py-1.5 text-[14px] lg:text-[13.5px] transition-colors ${
-                      isSelected
-                        ? 'bg-[#EFEFEF] dark:bg-[#2A2A2A] text-[#0D0D0D] dark:text-white font-medium'
-                        : 'text-[#1F1F1F] dark:text-[#E5E5E5] hover:bg-[#EFEFEF] dark:hover:bg-[#262626]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextId = isSelected ? null : proj.id;
-                        setActiveProjectId(nextId);
-                        if (nextId) {
-                          setActiveConversation(null);
-                          setMessages([]);
-                          setSection('chat');
-                        }
-                        setMobileMenuOpen(false);
-                      }}
-                      className="flex-1 min-w-0 flex items-center gap-3 text-left"
-                    >
-                      <Folder className="w-[17px] h-[17px] shrink-0 text-[#404040] dark:text-[#A1A1AA] stroke-[1.75]" />
-                      <span className="truncate">{proj.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteProject(proj.id)}
-                      aria-label={`Delete project ${proj.name}`}
-                      className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#737373] hover:text-red-500 shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setCreatingProject(true)}
-              className="w-full min-h-[38px] lg:min-h-[36px] flex items-center gap-3 px-3 py-1.5 rounded-xl text-[14px] lg:text-[13.5px] text-[#404040] dark:text-[#B4B4B8] hover:bg-[#EFEFEF] dark:hover:bg-[#262626] transition-colors"
-            >
-              <Folder className="w-[17px] h-[17px] shrink-0 stroke-[1.75]" />
-              <span>New project</span>
-            </button>
-          )}
         </div>
 
         {/* Pinned Section with chat-bubble icons matching reference */}
@@ -1501,7 +1550,7 @@ export function UserWorkspace({
 
           {(section === 'images' || section === 'videos') && (
             <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Flow Studio')}
+              {secondaryHeader('Media Studio')}
               <div className="flex-1 min-h-0">
                 <Suspense fallback={LazyViewFallback}>
                   <FlowStudio
@@ -1677,10 +1726,10 @@ export function UserWorkspace({
                       >
                         <Sparkles className="w-6 h-6 text-[#4F6BFF]" />
                         <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
-                          Flow Studio (Images &amp; Videos)
+                          Media Studio (Images &amp; Videos)
                         </h2>
                         <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
-                          Generate high-res artwork, animate images into cinematic clips, and manage visuals in one unified Flow studio.
+                          Generate high-res artwork, animate images into cinematic clips, and manage visuals in one unified Media Studio.
                         </p>
                       </button>
 
