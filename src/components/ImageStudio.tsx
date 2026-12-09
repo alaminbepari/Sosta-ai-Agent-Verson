@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   Download,
+  Film,
   Globe,
   Image as ImageIcon,
   Loader2,
@@ -40,6 +41,7 @@ interface ImageStudioProps {
   onCreditsUpdated: (newBalance: number) => void;
   onOpenUpgrade: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
+  onAnimateInVideo?: (item: { imageDataUrl: string; prompt: string }) => void;
 }
 
 interface GeneratedImageItem {
@@ -83,6 +85,7 @@ export function ImageStudio({
   onCreditsUpdated,
   onOpenUpgrade,
   onOpenAuth,
+  onAnimateInVideo,
 }: ImageStudioProps) {
   const imageModels = useMemo(
     () =>
@@ -739,6 +742,16 @@ export function ImageStudio({
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>Remix</span>
                         </button>
+                        {onAnimateInVideo && (
+                          <button
+                            type="button"
+                            onClick={() => onAnimateInVideo({ imageDataUrl: item.imageDataUrl, prompt: item.prompt })}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[#2563EB] dark:text-[#8FB0FF] bg-[#4F6BFF]/10 hover:bg-[#4F6BFF]/15 font-medium transition-colors"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            <span>Animate</span>
+                          </button>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1">

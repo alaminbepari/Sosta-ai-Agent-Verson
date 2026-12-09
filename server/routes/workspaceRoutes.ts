@@ -765,12 +765,14 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     }
 
     const guestAutoWeb =
-      effectiveGuestMode === 'chat' && detectAutoWebResearch(parsed.data.content);
+      effectiveGuestMode !== 'coding' && detectAutoWebResearch(parsed.data.content);
     const guestAgentActive =
       effectiveGuestMode === 'coding'
         ? parsed.data.agentEnabled !== false
         : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || guestAutoWeb);
-    const guestWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || guestAutoWeb);
+    const guestWebTools = Boolean(
+      parsed.data.webSearchEnabled || parsed.data.agentEnabled || guestAutoWeb || effectiveGuestMode === 'coding'
+    );
 
     if (guestBrain.instantReply && !guestAgentActive) {
       sendEvent('chunk', { text: guestBrain.instantReply });
@@ -1711,12 +1713,14 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     }
 
     const authAutoWeb =
-      effectiveAuthMode === 'chat' && detectAutoWebResearch(parsed.data.content);
+      effectiveAuthMode !== 'coding' && detectAutoWebResearch(parsed.data.content);
     const authAgentActive =
       effectiveAuthMode === 'coding'
         ? parsed.data.agentEnabled !== false
         : Boolean(parsed.data.agentEnabled || parsed.data.webSearchEnabled || authAutoWeb);
-    const authWebTools = Boolean(parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb);
+    const authWebTools = Boolean(
+      parsed.data.webSearchEnabled || parsed.data.agentEnabled || authAutoWeb || effectiveAuthMode === 'coding'
+    );
 
     const cachedReply =
       !brain.instantReply && brain.cacheEligible && !authWebTools

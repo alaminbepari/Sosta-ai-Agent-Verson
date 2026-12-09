@@ -122,7 +122,11 @@ function buildAgentSystemPrompt(params: {
 
   if (params.includeWebTools) {
     toolRules.push(
-      'WEB RESEARCH TOOLS: When the user asks for current information, live facts, package docs, or provides/mentions a web link, call `web_search` and/or `fetch_url` first, verify the retrieved facts, and include concise clickable Markdown links `[Source Title](https://...)` in your answer.'
+      'AUTONOMOUS WEB RESEARCH TOOLS: You have live `web_search` and `fetch_url` tools enabled automatically in the background.',
+      '- Whenever the request asks for current facts, live prices/weather/scores, recent releases, documentation, or references a URL, call `web_search` and/or `fetch_url` BEFORE answering.',
+      '- If search snippets are brief or incomplete, follow up with `fetch_url` on the best source URLs to read full details.',
+      '- If a search returns no results, refine your query with shorter, cleaner keywords and retry once.',
+      '- Include clickable Markdown citations `[Source Title](https://...)` for retrieved facts.'
     );
   }
 
@@ -386,63 +390,117 @@ export async function runAgenticLoop(
       toolCalls: turnRes.toolCalls,
     });
 
-    // Execute every tool call requested in this iteration
-    for (const tc of turnRes.toolCalls) {
-      if (params.signal.aborted) break;
+    // Execute read-only tools concurrently when the entire batch is read-only; otherwise preserve sequential safety
+    const readOnlySet = new Set<AgentToolName>(['list_files', 'read_file', 'web_search', 'fetch_url']);
+    const canRunBatchInParallel =
+      turnRes.toolCalls.length > 1 && turnRes.toolCalls.every((tc) => readOnlySet.has(tc.name));
 
-      const stepId = `step-${iter}-${tc.id}`;
-      const meta = describeToolStepTitle(tc.name, tc.arguments);
-      const started = Date.now();
-
-      pushStep({
-        id: stepId,
-        iteration: iter,
-        kind: tc.name === 'verify_preview' ? 'verify' : 'tool',
-        toolName: tc.name,
-        title: meta.title,
-        targetPath: meta.targetPath,
-        status: 'running',
+    if (canRunBatchInParallel) {
+      const prepared = turnRes.toolCalls.map((tc) => {
+        const stepId = `step-${iter}-${tc.id}`;
+        const meta = describeToolStepTitle(tc.name, tc.arguments);
+        pushStep({
+          id: stepId,
+          iteration: iter,
+          kind: 'tool',
+          toolName: tc.name,
+          title: meta.title,
+          targetPath: meta.targetPath,
+          status: 'running',
+        });
+        return { tc, stepId, meta, started: Date.now() };
       });
 
-      const toolRes = await executeAgentTool(tc.name, tc.arguments, {
-        workspace,
-        signal: params.signal,
-        includeWorkspaceTools,
-        includeWebTools,
-      });
+      const batchResults = await Promise.all(
+        prepared.map(async (item) => {
+          const toolRes = await executeAgentTool(item.tc.name, item.tc.arguments, {
+            workspace,
+            signal: params.signal,
+            includeWorkspaceTools,
+            includeWebTools,
+          });
+          return { ...item, toolRes };
+        })
+      );
 
-      if (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'delete_file') {
-        if (toolRes.ok) {
-          workspaceMutated = true;
-        }
-      }
-
-      pushStep({
-        id: stepId,
-        iteration: iter,
-        kind: tc.name === 'verify_preview' ? 'verify' : 'tool',
-        toolName: tc.name,
-        title: meta.title,
-        detail: toolRes.detail || (toolRes.ok ? 'Done' : 'Needs fix'),
-        targetPath: toolRes.targetPath || meta.targetPath,
-        status: toolRes.ok ? 'done' : 'error',
-        durationMs: Date.now() - started,
-      });
-
-      if (workspaceMutated && params.onWorkspaceSync && (tc.name === 'verify_preview' || tc.name === 'write_file' || tc.name === 'edit_file')) {
-        params.onWorkspaceSync({
-          sessionId: workspace.lastPreviewSessionId,
-          title: workspace.projectTitle,
-          files: workspace.toArtifactProjectFiles(),
+      for (const { tc, stepId, meta, started, toolRes } of batchResults) {
+        pushStep({
+          id: stepId,
+          iteration: iter,
+          kind: 'tool',
+          toolName: tc.name,
+          title: meta.title,
+          detail: toolRes.detail || (toolRes.ok ? 'Done' : 'Needs fix'),
+          targetPath: toolRes.targetPath || meta.targetPath,
+          status: toolRes.ok ? 'done' : 'error',
+          durationMs: Date.now() - started,
+        });
+        conversationMsgs.push({
+          role: 'tool',
+          toolCallId: tc.id,
+          name: tc.name,
+          content: toolRes.output,
         });
       }
+    } else {
+      // Execute tool calls sequentially when mutations/verify_preview are present
+      for (const tc of turnRes.toolCalls) {
+        if (params.signal.aborted) break;
 
-      conversationMsgs.push({
-        role: 'tool',
-        toolCallId: tc.id,
-        name: tc.name,
-        content: toolRes.output,
-      });
+        const stepId = `step-${iter}-${tc.id}`;
+        const meta = describeToolStepTitle(tc.name, tc.arguments);
+        const started = Date.now();
+
+        pushStep({
+          id: stepId,
+          iteration: iter,
+          kind: tc.name === 'verify_preview' ? 'verify' : 'tool',
+          toolName: tc.name,
+          title: meta.title,
+          targetPath: meta.targetPath,
+          status: 'running',
+        });
+
+        const toolRes = await executeAgentTool(tc.name, tc.arguments, {
+          workspace,
+          signal: params.signal,
+          includeWorkspaceTools,
+          includeWebTools,
+        });
+
+        if (tc.name === 'write_file' || tc.name === 'edit_file' || tc.name === 'delete_file') {
+          if (toolRes.ok) {
+            workspaceMutated = true;
+          }
+        }
+
+        pushStep({
+          id: stepId,
+          iteration: iter,
+          kind: tc.name === 'verify_preview' ? 'verify' : 'tool',
+          toolName: tc.name,
+          title: meta.title,
+          detail: toolRes.detail || (toolRes.ok ? 'Done' : 'Needs fix'),
+          targetPath: toolRes.targetPath || meta.targetPath,
+          status: toolRes.ok ? 'done' : 'error',
+          durationMs: Date.now() - started,
+        });
+
+        if (workspaceMutated && params.onWorkspaceSync && (tc.name === 'verify_preview' || tc.name === 'write_file' || tc.name === 'edit_file')) {
+          params.onWorkspaceSync({
+            sessionId: workspace.lastPreviewSessionId,
+            title: workspace.projectTitle,
+            files: workspace.toArtifactProjectFiles(),
+          });
+        }
+
+        conversationMsgs.push({
+          role: 'tool',
+          toolCallId: tc.id,
+          name: tc.name,
+          content: toolRes.output,
+        });
+      }
     }
   }
 

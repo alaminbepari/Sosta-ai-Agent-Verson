@@ -90,11 +90,8 @@ import { MobileSwipeDrawer } from './MobileSwipeDrawer';
 import { PWAInstallButton } from './PWAInstallButton';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 
-const ImageStudio = lazyWithRetry(() =>
-  import('./ImageStudio').then((m) => ({ default: m.ImageStudio }))
-);
-const VideoStudio = lazyWithRetry(() =>
-  import('./VideoStudio').then((m) => ({ default: m.VideoStudio }))
+const FlowStudio = lazyWithRetry(() =>
+  import('./FlowStudio').then((m) => ({ default: m.FlowStudio }))
 );
 const SettingsProfileView = lazyWithRetry(() =>
   import('./AccountViews').then((m) => ({ default: m.SettingsProfileView }))
@@ -617,11 +614,11 @@ export function UserWorkspace({
   const handleSelectNav = (target: WorkspaceSection) => {
     if (isGuest && target !== 'chat' && target !== 'settings' && target !== 'subscription') {
       const featureLabels: Partial<Record<WorkspaceSection, string>> = {
-        images: 'Image Generation Studio',
-        videos: 'Video Generation Studio',
+        images: 'Flow Studio (Images & Videos)',
+        videos: 'Flow Studio (Images & Videos)',
         library: 'Conversation Library',
         writing: 'AI Writing mode',
-        coding: 'AI Coding mode',
+        coding: 'Code Studio',
         file: 'File Assistant',
         explore: 'Explore Models & Studios',
         subscription: 'Plans & Pricing',
@@ -962,22 +959,13 @@ export function UserWorkspace({
         className="flex-1 min-h-0 overflow-y-auto zelora-no-scrollbar scroll-smooth px-2.5 pb-4"
       >
         <nav aria-label="Workspace navigation" className="space-y-0.5 pt-0.5">
-          {canUseImages &&
+          {(canUseImages || canUseVideos) &&
             sidebarNavButton(
-              'images',
-              'Images',
-              ImageIcon,
-              () => handleSelectNav('images'),
-              section === 'images',
-              false
-            )}
-          {canUseVideos &&
-            sidebarNavButton(
-              'videos',
-              'Videos',
-              Clapperboard,
-              () => handleSelectNav('videos'),
-              section === 'videos',
+              canUseImages ? 'images' : 'videos',
+              'Flow Studio',
+              Sparkles,
+              () => handleSelectNav(canUseImages ? 'images' : 'videos'),
+              section === 'images' || section === 'videos',
               false
             )}
           {sidebarNavButton(
@@ -998,7 +986,7 @@ export function UserWorkspace({
           )}
           {sidebarNavButton(
             'coding',
-            'AI Coding',
+            'Code Studio',
             Code2,
             () => handleSelectNav('coding'),
             section === 'coding',
@@ -1511,31 +1499,16 @@ export function UserWorkspace({
                 />
               )}
 
-          {section === 'images' && (
+          {(section === 'images' || section === 'videos') && (
             <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Images')}
+              {secondaryHeader('Flow Studio')}
               <div className="flex-1 min-h-0">
                 <Suspense fallback={LazyViewFallback}>
-                  <ImageStudio
-                    user={user}
-                    models={models}
-                    onCreditsUpdated={(bal) =>
-                      user && onUserUpdated({ ...user, creditsBalance: bal })
-                    }
-                    onOpenUpgrade={() => setSection('subscription')}
-                    onOpenAuth={onOpenAuth}
-                  />
-                </Suspense>
-              </div>
-            </div>
-          )}
-
-          {section === 'videos' && (
-            <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Videos')}
-              <div className="flex-1 min-h-0">
-                <Suspense fallback={LazyViewFallback}>
-                  <VideoStudio
+                  <FlowStudio
+                    activeTab={section === 'videos' ? 'videos' : 'images'}
+                    onTabChange={(tab) => setSection(tab)}
+                    imageEnabled={canUseImages}
+                    videoEnabled={canUseVideos}
                     user={user}
                     models={models}
                     onCreditsUpdated={(bal) =>
@@ -1697,37 +1670,33 @@ export function UserWorkspace({
                   {/* Quick Studio Launchers */}
                   {(canUseImages || canUseVideos) && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {canUseImages && (
-                        <button
-                          type="button"
-                          onClick={() => setSection('images')}
-                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
-                        >
-                          <ImageIcon className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
-                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
-                            Image Generation Studio
-                          </h2>
-                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
-                            Generate illustrations, editorial shots, and product visuals across 5 aspect ratios.
-                          </p>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSection(canUseImages ? 'images' : 'videos')}
+                        className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                      >
+                        <Sparkles className="w-6 h-6 text-[#4F6BFF]" />
+                        <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                          Flow Studio (Images &amp; Videos)
+                        </h2>
+                        <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                          Generate high-res artwork, animate images into cinematic clips, and manage visuals in one unified Flow studio.
+                        </p>
+                      </button>
 
-                      {canUseVideos && (
-                        <button
-                          type="button"
-                          onClick={() => setSection('videos')}
-                          className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
-                        >
-                          <Clapperboard className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
-                          <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
-                            Video Generation Studio
-                          </h2>
-                          <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
-                            Render text-to-video scenes, animate reference images, and extend generated clips up to 15s.
-                          </p>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleSelectNav('coding')}
+                        className="zelora-interactive-card text-left rounded-3xl border border-[#E5E5E5] dark:border-[#323232] bg-[#FAFAFA] dark:bg-[#1B1B1B] hover:border-[#0D0D0D] dark:hover:border-white hover:shadow-md p-6"
+                      >
+                        <Code2 className="w-6 h-6 text-[#0D0D0D] dark:text-white" />
+                        <h2 className="mt-3 font-display text-lg font-semibold text-[#0D0D0D] dark:text-white">
+                          Code Studio (Autonomous App Builder)
+                        </h2>
+                        <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA] leading-relaxed">
+                          Build full interactive React &amp; Next.js apps with Trio Agent, auto-verified localhost previews, and one-click code export.
+                        </p>
+                      </button>
                     </div>
                   )}
 

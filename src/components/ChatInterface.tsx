@@ -24,7 +24,6 @@ import {
   Eye,
   FileText,
   FolderArchive,
-  Globe,
   GripVertical,
   Image as ImageIcon,
   Layers,
@@ -327,7 +326,6 @@ export function ChatInterface({
   const [agentStages, setAgentStages] = useState<AgentStageEvent[]>([]);
   const [agentSteps, setAgentSteps] = useState<AgentStepEvent[]>([]);
   const [streamingMedia, setStreamingMedia] = useState<GeneratedMediaItem[]>([]);
-  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [canvasExpanded, setCanvasExpanded] = useState(false);
   const [canvasWidthPct, setCanvasWidthPct] = useState(58);
@@ -1048,8 +1046,7 @@ export function ChatInterface({
           autoMode: isAutoModelMode,
           mode: mode === 'writing' || mode === 'coding' ? mode : 'chat',
           agentMode: mode === 'coding' || mode === 'chat' ? codingAgentMode : 'single',
-          agentEnabled: mode === 'coding' || webSearchEnabled ? true : undefined,
-          webSearchEnabled,
+          agentEnabled: mode === 'coding' ? true : undefined,
           isVoiceMode: opts.isVoiceMode,
           history: opts.regenerate ? historySnapshot.slice(0, -1) : historySnapshot,
         },
@@ -1261,8 +1258,7 @@ export function ChatInterface({
           autoMode: isAutoModelMode,
           mode,
           agentMode: mode === 'coding' || mode === 'chat' ? codingAgentMode : 'single',
-          agentEnabled: mode === 'coding' || webSearchEnabled ? true : undefined,
-          webSearchEnabled,
+          agentEnabled: mode === 'coding' ? true : undefined,
           content: opts.content,
           modeOptions: getModeOptions(),
           attachments: opts.attachmentsToSend,
@@ -1848,22 +1844,6 @@ export function ChatInterface({
                     </button>
                   </div>
                 )}
-
-                <button
-                  type="button"
-                  data-testid="web-agent-toggle"
-                  onClick={() => setWebSearchEnabled((v) => !v)}
-                  aria-pressed={webSearchEnabled}
-                  title="Enable live Web Search & URL Reader agent tools"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    webSearchEnabled
-                      ? 'border-[#4F6BFF]/45 bg-[#4F6BFF]/10 text-[#2563EB] dark:text-[#8FB0FF]'
-                      : 'border-[#E2E2E2] dark:border-[#3A3A3A] bg-[#F7F7F8] dark:bg-[#222222] text-[#666666] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5 shrink-0" />
-                  <span>Web Agent</span>
-                </button>
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">

@@ -464,47 +464,99 @@ export async function runLiveWebSearch(
     }
   }
 
-  // Primary zero-key public search via DuckDuckGo HTML endpoint
-  try {
-    const resp = await fetch(
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`,
-      {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Accept: 'text/html',
-        },
-        signal: signal ?? AbortSignal.timeout(9000),
-      }
-    );
-    if (resp.ok) {
-      const html = await resp.text();
-      const results: Array<{ title: string; url: string; snippet: string }> = [];
-      const titleRe =
-        /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-      const snippetRe =
-        /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
+  // Primary zero-key public search via DuckDuckGo HTML endpoint (with concise query retry)
+  const ddgQueries = [cleanQuery];
+  const conciseQuery = cleanQuery
+    .replace(/[?!.,;:'"()[\]{}]/g, ' ')
+    .replace(/\b(?:please|tell|me|what|is|the|how|can|you|bolo|ajker|latest)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (conciseQuery && conciseQuery.toLowerCase() !== cleanQuery.toLowerCase() && conciseQuery.split(' ').length >= 2) {
+    ddgQueries.push(conciseQuery);
+  }
 
-      const snippets: string[] = [];
-      let sMatch: RegExpExecArray | null;
-      while ((sMatch = snippetRe.exec(html)) !== null) {
-        snippets.push(decodeHtmlEntities(sMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()));
-      }
+  for (const ddgQuery of ddgQueries) {
+    try {
+      const resp = await fetch(
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(ddgQuery)}`,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'text/html',
+          },
+          signal: signal ?? AbortSignal.timeout(9000),
+        }
+      );
+      if (resp.ok) {
+        const html = await resp.text();
+        const results: Array<{ title: string; url: string; snippet: string }> = [];
+        const titleRe =
+          /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        const snippetRe =
+          /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
 
-      let tMatch: RegExpExecArray | null;
-      let idx = 0;
-      while ((tMatch = titleRe.exec(html)) !== null && results.length < limit) {
-        const href = extractDuckDuckGoUrl(tMatch[1]);
-        const title = decodeHtmlEntities(tMatch[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-        const snippet = snippets[idx] || '';
-        idx += 1;
-        if (title && /^https?:\/\//i.test(href)) {
-          results.push({ title, url: href, snippet: snippet.slice(0, 320) });
+        const snippets: string[] = [];
+        let sMatch: RegExpExecArray | null;
+        while ((sMatch = snippetRe.exec(html)) !== null) {
+          snippets.push(decodeHtmlEntities(sMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()));
+        }
+
+        let tMatch: RegExpExecArray | null;
+        let idx = 0;
+        while ((tMatch = titleRe.exec(html)) !== null && results.length < limit) {
+          const href = extractDuckDuckGoUrl(tMatch[1]);
+          const title = decodeHtmlEntities(tMatch[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+          const snippet = snippets[idx] || '';
+          idx += 1;
+          if (title && /^https?:\/\//i.test(href)) {
+            results.push({ title, url: href, snippet: snippet.slice(0, 320) });
+          }
+        }
+
+        if (results.length > 0) {
+          return { source: 'duckduckgo', results };
         }
       }
+    } catch {
+      // Try next query / fallback search providers
+    }
+  }
 
-      if (results.length > 0) {
-        return { source: 'duckduckgo', results };
+  // Secondary zero-key fallback: DuckDuckGo Instant Answer JSON API
+  try {
+    const iaUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(conciseQuery || cleanQuery)}&format=json&no_html=1&skip_disambig=1`;
+    const resp = await fetch(iaUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'SostaAI-Agent/1.0' },
+      signal: signal ?? AbortSignal.timeout(7000),
+    });
+    if (resp.ok) {
+      const ia = (await resp.json()) as {
+        Heading?: string;
+        AbstractText?: string;
+        AbstractURL?: string;
+        RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+      };
+      const items: Array<{ title: string; url: string; snippet: string }> = [];
+      if (ia.AbstractText && ia.AbstractURL) {
+        items.push({
+          title: ia.Heading || cleanQuery,
+          url: ia.AbstractURL,
+          snippet: ia.AbstractText.slice(0, 320),
+        });
+      }
+      for (const topic of ia.RelatedTopics || []) {
+        if (items.length >= limit) break;
+        if (topic.Text && topic.FirstURL) {
+          items.push({
+            title: topic.Text.split(' - ')[0].slice(0, 90) || cleanQuery,
+            url: topic.FirstURL,
+            snippet: topic.Text.slice(0, 320),
+          });
+        }
+      }
+      if (items.length > 0) {
+        return { source: 'duckduckgo-instant', results: items };
       }
     }
   } catch {

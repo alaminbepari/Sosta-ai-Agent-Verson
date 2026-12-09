@@ -37,12 +37,23 @@ import {
 } from '../lib/videoStudioUtils';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 
+export interface PendingVideoStartFrame {
+  id: number;
+  name: string;
+  dataBase64: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  previewUrl: string;
+  prompt?: string;
+}
+
 interface VideoStudioProps {
   user: UserProfile | null;
   models: AIModelRecord[];
   onCreditsUpdated: (newBalance: number) => void;
   onOpenUpgrade: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
+  pendingStartFrame?: PendingVideoStartFrame | null;
+  onPendingStartFrameConsumed?: () => void;
 }
 
 interface GeneratedVideoItem {
@@ -96,6 +107,8 @@ export function VideoStudio({
   onCreditsUpdated,
   onOpenUpgrade,
   onOpenAuth,
+  pendingStartFrame = null,
+  onPendingStartFrameConsumed,
 }: VideoStudioProps) {
   const videoModels = useMemo(
     () =>
@@ -155,6 +168,22 @@ export function VideoStudio({
       setSelectedModelId(videoModels[0].id);
     }
   }, [videoModels, selectedModelId]);
+
+  useEffect(() => {
+    if (!pendingStartFrame) return;
+    setReferenceImage({
+      name: pendingStartFrame.name,
+      dataBase64: pendingStartFrame.dataBase64,
+      mimeType: pendingStartFrame.mimeType,
+      previewUrl: pendingStartFrame.previewUrl,
+    });
+    if (!prompt.trim() && pendingStartFrame.prompt) {
+      setPrompt(pendingStartFrame.prompt);
+    }
+    setStatusNotice('Loaded image from Flow Studio as your Start Frame.');
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    onPendingStartFrameConsumed?.();
+  }, [pendingStartFrame, prompt, onPendingStartFrameConsumed]);
 
   // Clamp 15s -> 10s when both start & end frames are selected
   useEffect(() => {

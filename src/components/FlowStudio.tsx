@@ -1,0 +1,198 @@
+import { useCallback, useState } from 'react';
+import { Clapperboard, Image as ImageIcon, Sparkles } from 'lucide-react';
+import type { AIModelRecord, UserProfile } from '../../shared/types';
+import { getAuthToken } from '../lib/api';
+import { ImageStudio } from './ImageStudio';
+import { VideoStudio, type PendingVideoStartFrame } from './VideoStudio';
+
+export type FlowStudioTab = 'images' | 'videos';
+
+interface FlowStudioProps {
+  activeTab: FlowStudioTab;
+  onTabChange: (tab: FlowStudioTab) => void;
+  imageEnabled: boolean;
+  videoEnabled: boolean;
+  user: UserProfile | null;
+  models: AIModelRecord[];
+  onCreditsUpdated: (newBalance: number) => void;
+  onOpenUpgrade: () => void;
+  onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
+}
+
+async function resolveImageUrlToFrame(
+  imageDataUrl: string,
+  prompt: string
+): Promise<PendingVideoStartFrame | null> {
+  const safePrompt = prompt.trim();
+  const dataMatch = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(imageDataUrl);
+  if (dataMatch) {
+    const rawMime = dataMatch[1].toLowerCase();
+    const mimeType: 'image/png' | 'image/jpeg' | 'image/webp' =
+      rawMime === 'image/jpeg' ? 'image/jpeg' : rawMime === 'image/webp' ? 'image/webp' : 'image/png';
+    return {
+      id: Date.now(),
+      name: 'flow-image-frame.png',
+      mimeType,
+      dataBase64: dataMatch[2],
+      previewUrl: imageDataUrl,
+      prompt: safePrompt,
+    };
+  }
+
+  try {
+    const token = getAuthToken();
+    const res = await fetch(imageDataUrl, {
+      credentials: 'include',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const mimeType: 'image/png' | 'image/jpeg' | 'image/webp' =
+      blob.type === 'image/jpeg' ? 'image/jpeg' : blob.type === 'image/webp' ? 'image/webp' : 'image/png';
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to encode image frame'));
+      reader.readAsDataURL(blob);
+    });
+    const base64 = dataUrl.split(',')[1] || '';
+    if (!base64) return null;
+    return {
+      id: Date.now(),
+      name: 'flow-image-frame.png',
+      mimeType,
+      dataBase64: base64,
+      previewUrl: dataUrl,
+      prompt: safePrompt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function FlowStudio({
+  activeTab,
+  onTabChange,
+  imageEnabled,
+  videoEnabled,
+  user,
+  models,
+  onCreditsUpdated,
+  onOpenUpgrade,
+  onOpenAuth,
+}: FlowStudioProps) {
+  const [pendingFrame, setPendingFrame] = useState<PendingVideoStartFrame | null>(null);
+
+  const effectiveTab: FlowStudioTab =
+    activeTab === 'videos' && videoEnabled
+      ? 'videos'
+      : activeTab === 'images' && imageEnabled
+      ? 'images'
+      : videoEnabled
+      ? 'videos'
+      : 'images';
+
+  const handleAnimateInVideo = useCallback(
+    async (item: { imageDataUrl: string; prompt: string }) => {
+      if (!videoEnabled) return;
+      const frame = await resolveImageUrlToFrame(item.imageDataUrl, item.prompt);
+      if (frame) {
+        setPendingFrame(frame);
+      }
+      onTabChange('videos');
+    },
+    [onTabChange, videoEnabled]
+  );
+
+  return (
+    <div className="h-full flex flex-col min-h-0 bg-white dark:bg-[#212121]">
+      {/* Google Flow-style unified switcher bar */}
+      <div className="shrink-0 border-b border-[#EBEBEB] dark:border-[#2E2E2E] bg-[#FAFAFA]/90 dark:bg-[#1B1B1D]/90 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="hidden sm:flex items-center gap-2 min-w-0">
+          <span className="w-7 h-7 rounded-xl bg-gradient-to-br from-[#2563EB] via-[#7C3AED] to-[#EC4899] text-white inline-flex items-center justify-center shadow-xs shrink-0">
+            <Sparkles className="w-3.5 h-3.5" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-[12.5px] font-semibold text-[#0D0D0D] dark:text-white leading-none">
+              Flow Studio
+            </p>
+            <p className="text-[11px] text-[#6B6B6B] dark:text-[#A1A1AA] mt-0.5 truncate">
+              Image &amp; Video creation workspace
+            </p>
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Flow Studio mode"
+          data-testid="flow-studio-tabs"
+          className="inline-flex items-center p-1 rounded-full border border-[#E2E2E2] dark:border-[#36363A] bg-white dark:bg-[#262629] shadow-2xs mx-auto sm:mx-0"
+        >
+          {imageEnabled && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === 'images'}
+              data-testid="flow-tab-images"
+              onClick={() => onTabChange('images')}
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer ${
+                effectiveTab === 'images'
+                  ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] shadow-xs'
+                  : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>Create Image</span>
+            </button>
+          )}
+          {videoEnabled && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === 'videos'}
+              data-testid="flow-tab-videos"
+              onClick={() => onTabChange('videos')}
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer ${
+                effectiveTab === 'videos'
+                  ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] shadow-xs'
+                  : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+              }`}
+            >
+              <Clapperboard className="w-3.5 h-3.5 shrink-0" />
+              <span>Create Video</span>
+            </button>
+          )}
+        </div>
+
+        <span className="hidden lg:inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6B6B6B] dark:text-[#A1A1AA]">
+          <Clapperboard className="w-3.5 h-3.5 text-[#4F6BFF]" />
+          <span>Animate any image straight into Video</span>
+        </span>
+      </div>
+
+      {/* Unified canvas content (keeps both modes fast inside one screen) */}
+      <div className="flex-1 min-h-0">
+        {effectiveTab === 'images' ? (
+          <ImageStudio
+            user={user}
+            models={models}
+            onCreditsUpdated={onCreditsUpdated}
+            onOpenUpgrade={onOpenUpgrade}
+            onOpenAuth={onOpenAuth}
+            onAnimateInVideo={videoEnabled ? (item) => void handleAnimateInVideo(item) : undefined}
+          />
+        ) : (
+          <VideoStudio
+            user={user}
+            models={models}
+            onCreditsUpdated={onCreditsUpdated}
+            onOpenUpgrade={onOpenUpgrade}
+            onOpenAuth={onOpenAuth}
+            pendingStartFrame={pendingFrame}
+            onPendingStartFrameConsumed={() => setPendingFrame(null)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
