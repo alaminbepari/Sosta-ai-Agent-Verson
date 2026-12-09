@@ -270,6 +270,7 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
+  voiceServerAvailable?: boolean;
   openrouterProfitMarginPercent?: number;
   smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
   providerFamilyVisibility?: Record<string, boolean>;

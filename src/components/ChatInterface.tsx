@@ -130,6 +130,7 @@ interface ChatInterfaceProps {
     target: 'chat' | 'writing' | 'coding' | 'file' | 'images' | 'videos'
   ) => void;
   voiceChatEnabled?: boolean;
+  voiceServerAvailable?: boolean;
   fileUploadEnabled?: boolean;
   imageStudioEnabled?: boolean;
   videoStudioEnabled?: boolean;
@@ -217,6 +218,7 @@ export function ChatInterface({
   activeProjectName = null,
   onNavigateSection,
   voiceChatEnabled = true,
+  voiceServerAvailable = true,
   fileUploadEnabled = true,
   imageStudioEnabled = true,
   videoStudioEnabled = true,
@@ -1636,6 +1638,7 @@ export function ChatInterface({
             onTranscribed={handleDictationTranscribed}
             onCancel={() => setIsDictating(false)}
             onError={(msg) => setError(msg)}
+            voiceServerAvailable={voiceServerAvailable}
           />
         ) : (
           <div className="flex flex-col gap-1.5">
@@ -2789,6 +2792,7 @@ export function ChatInterface({
         isStreaming={isStreaming}
         streamingText={streamingText}
         latestReply={latestVoiceReply}
+        voiceServerAvailable={voiceServerAvailable}
         onSendVoicePrompt={submitVoicePrompt}
         onStopStreaming={handleStop}
         onNewChat={onNewChat}

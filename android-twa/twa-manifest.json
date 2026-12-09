@@ -1,6 +1,6 @@
 {
   "packageId": "com.sostaai.app",
-  "host": "ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app",
+  "host": "sosta-ai.ai.studio",
   "name": "SostaAI",
   "launcherName": "SostaAI",
   "display": "standalone",
@@ -13,9 +13,9 @@
   "backgroundColor": "#FFFFFF",
   "enableNotifications": true,
   "startUrl": "/",
-  "iconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-512x512.png",
-  "maskableIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-maskable-512x512.png",
-  "monochromeIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png",
+  "iconUrl": "https://sosta-ai.ai.studio/pwa-512x512.png",
+  "maskableIconUrl": "https://sosta-ai.ai.studio/pwa-maskable-512x512.png",
+  "monochromeIconUrl": "https://sosta-ai.ai.studio/pwa-192x192.png",
   "splashScreenFadeOutDuration": 280,
   "signingKey": {
     "path": "./sostaai-release.keystore",
@@ -27,24 +27,24 @@
     {
       "name": "New Chat",
       "shortName": "Chat",
-      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=chat",
-      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+      "url": "https://sosta-ai.ai.studio/?view=chat",
+      "chosenIconUrl": "https://sosta-ai.ai.studio/pwa-192x192.png"
     },
     {
       "name": "Image Studio",
       "shortName": "Images",
-      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=images",
-      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+      "url": "https://sosta-ai.ai.studio/?view=images",
+      "chosenIconUrl": "https://sosta-ai.ai.studio/pwa-192x192.png"
     },
     {
       "name": "Video Studio",
       "shortName": "Videos",
-      "url": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/?view=videos",
-      "chosenIconUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/pwa-192x192.png"
+      "url": "https://sosta-ai.ai.studio/?view=videos",
+      "chosenIconUrl": "https://sosta-ai.ai.studio/pwa-192x192.png"
     }
   ],
   "generatorApp": "bubblewrap-cli",
-  "webManifestUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/manifest.webmanifest",
+  "webManifestUrl": "https://sosta-ai.ai.studio/manifest.webmanifest",
   "fallbackType": "customtabs",
   "features": {
     "playBilling": {
@@ -57,11 +57,19 @@
   "enableSiteSettingsShortcut": true,
   "isChromeOSOnly": false,
   "isMetaQuest": false,
-  "fullScopeUrl": "https://ais-pre-t575da56shuhcmfcuefqxe-545545929795.asia-east1.run.app/",
-  "minSdkVersion": 23,
+  "fullScopeUrl": "https://sosta-ai.ai.studio/",
+  "minSdkVersion": 24,
   "orientation": "portrait",
-  "fingerprints": [],
-  "additionalTrustedOrigins": [],
+  "fingerprints": [
+    {
+      "name": "SostaAI Release Key",
+      "value": "BC:E7:B0:E0:F6:6C:84:C1:A1:77:4F:7F:57:A3:01:C0:27:76:87:F3:E7:FD:F9:DB:DC:C4:F5:DC:43:AA:BE:6C"
+    }
+  ],
+  "additionalTrustedOrigins": [
+    "ais-dev-knz6mpyfh57od5jjieehaq-969201858634.asia-northeast1.run.app",
+    "ais-pre-knz6mpyfh57od5jjieehaq-969201858634.asia-northeast1.run.app"
+  ],
   "retainedBundles": [],
   "appVersion": "1"
 }

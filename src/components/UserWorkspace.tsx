@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BarChart3,
@@ -36,6 +36,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import type { ThemePreference } from '../lib/themeUtils';
 import type {
   AIModelRecord,
   BillingCycle,
@@ -87,20 +88,21 @@ import { ChatInterface, type GuestQuotaState } from './ChatInterface';
 import type { LegalDocType } from './LegalPageView';
 import { MobileSwipeDrawer } from './MobileSwipeDrawer';
 import { PWAInstallButton } from './PWAInstallButton';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 
-const ImageStudio = lazy(() =>
+const ImageStudio = lazyWithRetry(() =>
   import('./ImageStudio').then((m) => ({ default: m.ImageStudio }))
 );
-const VideoStudio = lazy(() =>
+const VideoStudio = lazyWithRetry(() =>
   import('./VideoStudio').then((m) => ({ default: m.VideoStudio }))
 );
-const SettingsProfileView = lazy(() =>
+const SettingsProfileView = lazyWithRetry(() =>
   import('./AccountViews').then((m) => ({ default: m.SettingsProfileView }))
 );
-const SubscriptionBillingView = lazy(() =>
+const SubscriptionBillingView = lazyWithRetry(() =>
   import('./AccountViews').then((m) => ({ default: m.SubscriptionBillingView }))
 );
-const UsageCreditsView = lazy(() =>
+const UsageCreditsView = lazyWithRetry(() =>
   import('./AccountViews').then((m) => ({ default: m.UsageCreditsView }))
 );
 
@@ -141,8 +143,10 @@ interface UserWorkspaceProps {
   firebaseUid?: string | null;
   siteName: string;
   theme: 'dark' | 'light';
+  themePreference?: ThemePreference;
   runtimeConfig?: RuntimeConfigMap;
   onToggleTheme: () => void;
+  onChangeThemePreference?: (preference: ThemePreference) => void;
   onUserUpdated: (user: UserProfile) => void;
   onLogout: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
@@ -162,8 +166,10 @@ export function UserWorkspace({
   firebaseUid = null,
   siteName,
   theme,
+  themePreference = 'system',
   runtimeConfig,
   onToggleTheme,
+  onChangeThemePreference,
   onUserUpdated,
   onLogout,
   onOpenAuth,
@@ -1494,6 +1500,7 @@ export function UserWorkspace({
                   activeProjectName={activeProject?.name ?? null}
                   onNavigateSection={(target) => handleSelectNav(target)}
                   voiceChatEnabled={canUseVoice}
+                  voiceServerAvailable={runtimeConfig?.voiceServerAvailable ?? true}
                   fileUploadEnabled={canUseFiles}
                   imageStudioEnabled={canUseImages}
                   videoStudioEnabled={canUseVideos}
@@ -1988,7 +1995,9 @@ export function UserWorkspace({
                       user={user}
                       models={models}
                       theme={theme}
+                      themePreference={themePreference}
                       onToggleTheme={onToggleTheme}
+                      onChangeThemePreference={onChangeThemePreference}
                       onUserUpdated={onUserUpdated}
                       onAccountDeleted={onLogout}
                       onOpenLegal={onOpenLegal}
@@ -2010,32 +2019,62 @@ export function UserWorkspace({
                       </p>
                     </div>
 
-                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">
+                    <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex flex-wrap items-center justify-between gap-4">
                       <div>
                         <p className="text-sm font-semibold text-[#0D0D0D] dark:text-white">
                           Appearance
                         </p>
                         <p className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                          Current theme: {theme === 'dark' ? 'Dark' : 'Light'}
+                          {themePreference === 'system'
+                            ? `Auto (System · ${theme === 'dark' ? 'Dark' : 'Light'})`
+                            : `Manual (${theme === 'dark' ? 'Dark' : 'Light'})`}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={onToggleTheme}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#D9D9D9] dark:border-[#424242] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
-                      >
-                        {theme === 'dark' ? (
-                          <>
-                            <Sun className="w-4 h-4" />
-                            <span>Switch to Light</span>
-                          </>
-                        ) : (
-                          <>
-                            <Moon className="w-4 h-4" />
-                            <span>Switch to Dark</span>
-                          </>
-                        )}
-                      </button>
+                      {onChangeThemePreference ? (
+                        <div
+                          role="group"
+                          aria-label="Theme preference"
+                          className="inline-flex items-center p-1 rounded-full border border-[#D9D9D9] dark:border-[#3A3A3A] bg-[#F5F5F5] dark:bg-[#2A2A2A]"
+                        >
+                          {(['system', 'light', 'dark'] as const).map((mode) => {
+                            const active = themePreference === mode;
+                            const label =
+                              mode === 'system' ? 'Auto' : mode === 'light' ? 'Light' : 'Dark';
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => onChangeThemePreference(mode)}
+                                className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                                  active
+                                    ? 'bg-white dark:bg-[#171717] text-[#0D0D0D] dark:text-white shadow-xs'
+                                    : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onToggleTheme}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[#D9D9D9] dark:border-[#424242] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F] transition-colors"
+                        >
+                          {theme === 'dark' ? (
+                            <>
+                              <Sun className="w-4 h-4" />
+                              <span>Switch to Light</span>
+                            </>
+                          ) : (
+                            <>
+                              <Moon className="w-4 h-4" />
+                              <span>Switch to Dark</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
 
                     <div className="rounded-2xl border border-[#EBEBEB] dark:border-[#323232] p-5 flex items-center justify-between gap-4">

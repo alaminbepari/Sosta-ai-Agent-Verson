@@ -1230,7 +1230,9 @@ export function SettingsProfileView({
   user,
   models,
   theme,
+  themePreference = 'system',
   onToggleTheme,
+  onChangeThemePreference,
   onUserUpdated,
   onAccountDeleted,
   onOpenLegal,
@@ -1239,7 +1241,9 @@ export function SettingsProfileView({
   user: UserProfile;
   models: AIModelRecord[];
   theme: 'dark' | 'light';
+  themePreference?: 'system' | 'light' | 'dark';
   onToggleTheme: () => void;
+  onChangeThemePreference?: (preference: 'system' | 'light' | 'dark') => void;
   onUserUpdated: (u: UserProfile) => void;
   onAccountDeleted?: () => void;
   onOpenLegal?: (doc: LegalDocType) => void;
@@ -1378,23 +1382,52 @@ export function SettingsProfileView({
 
         {tab === 'settings' ? (
           <>
-            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 flex items-center justify-between gap-4">
+            <div className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
                   Interface Theme
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Switch between dark obsidian workspace and high-clarity light mode.
+                  {themePreference === 'system'
+                    ? `Auto (follows system · currently ${theme === 'dark' ? 'Dark' : 'Light'}).`
+                    : `Manual (${theme === 'dark' ? 'Dark' : 'Light'} mode).`}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
-              >
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                <span>Switch to {theme === 'dark' ? 'Light' : 'Dark'}</span>
-              </button>
+              {onChangeThemePreference ? (
+                <div
+                  role="group"
+                  aria-label="Interface theme preference"
+                  className="inline-flex items-center p-1 rounded-lg border border-slate-200 dark:border-[#242B3E] bg-slate-100 dark:bg-[#171C2C]"
+                >
+                  {(['system', 'light', 'dark'] as const).map((mode) => {
+                    const active = themePreference === mode;
+                    const label = mode === 'system' ? 'Auto' : mode === 'light' ? 'Light' : 'Dark';
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => onChangeThemePreference(mode)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                          active
+                            ? 'bg-white dark:bg-[#0B0E17] text-slate-950 dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-[#242B3E] text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#171C2C]"
+                >
+                  {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                  <span>Switch to {theme === 'dark' ? 'Light' : 'Dark'}</span>
+                </button>
+              )}
             </div>
 
             <form

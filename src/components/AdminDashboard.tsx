@@ -28,6 +28,7 @@ import {
   Activity,
   ArrowLeft,
   BarChart3,
+  Brain,
   Check,
   CheckCircle2,
   Clock,
@@ -233,13 +234,13 @@ export function AdminDashboard({
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [quickAddingModelKey, setQuickAddingModelKey] = useState<string | null>(null);
   const [newModel, setNewModel] = useState({
-    providerId: 'prov-google',
+    providerId: 'prov-openrouter',
     modelKey: '',
     displayName: '',
     description: '',
     capabilities: ['chat', 'writing', 'coding'] as ModelCapability[],
-    creditCostBase: 2,
-    creditCostPer1kTokens: 1,
+    creditCostBase: 0,
+    creditCostPer1kTokens: 450,
     providerInputCostPer1m: 0.3,
     providerOutputCostPer1m: 1.2,
     maxInputTokens: 128000,
@@ -339,11 +340,12 @@ export function AdminDashboard({
     setError(null);
     try {
       if (tab === 'overview') {
-        const res = await api.adminOverview();
+        const [res, sRes] = await Promise.all([api.adminOverview(), api.adminSettings()]);
         setKpis(res.kpis);
         setSmartBrainStats(res.smartBrainStats ?? null);
         setDailyUsage(res.dailyUsage);
         setModelBreakdown(res.modelBreakdown);
+        setSettings(sRes.settings);
       } else if (tab === 'users') {
         const [uRes, pRes] = await Promise.all([
           api.adminUsers({ q: userSearch, status: userFilter }),
@@ -1026,6 +1028,33 @@ export function AdminDashboard({
     }
   };
 
+  const [savingSmartBrain, setSavingSmartBrain] = useState(false);
+
+  const handleQuickSmartBrainChange = async (
+    nextMode: 'same_family' | 'cross_provider' | 'off'
+  ) => {
+    if (!settings) return;
+    setSavingSmartBrain(true);
+    setError(null);
+    try {
+      const nextSettings = { ...settings, smartBrainMode: nextMode };
+      await api.adminUpdateSettings(nextSettings);
+      setSettings(nextSettings);
+      const modeLabel =
+        nextMode === 'same_family'
+          ? 'Same-Family Smart Brain (Recommended)'
+          : nextMode === 'cross_provider'
+          ? 'Cross-Provider Ultra-Saver'
+          : 'Off';
+      flashNotice(`Zero-Cost AI Smart Brain set to ${modeLabel}.`);
+      onCatalogUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update AI Smart Brain mode.');
+    } finally {
+      setSavingSmartBrain(false);
+    }
+  };
+
   const handleSetAdminPassword = async (e: FormEvent) => {
     e.preventDefault();
     const check = validateStrongAdminPassword(newAdminPassword);
@@ -1339,39 +1368,91 @@ export function AdminDashboard({
                   </div>
                 </div>
 
-                {smartBrainStats && (
-                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                    <div>
-                      <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-                        AI Smart Brain Cost Optimizer
-                      </p>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
-                        Zero-cost instant greeting replies, 24h persistent cache, Auto-mode model routing &amp; reasoning throttling.
-                      </p>
+                {(smartBrainStats || settings) && (
+                  <div
+                    data-testid="admin-smart-brain-overview-card"
+                    className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 p-5 flex flex-col gap-4"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-lg bg-[#4F6BFF]/10 text-[#3B5BFF] dark:text-[#8BA1FF] inline-flex items-center justify-center shrink-0">
+                          <Brain className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+                              Zero-Cost AI Smart Brain
+                            </h2>
+                            {settings && (
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                ·{' '}
+                                {(settings.smartBrainMode ?? 'same_family') === 'same_family'
+                                  ? 'Same-Family Active'
+                                  : (settings.smartBrainMode ?? 'same_family') === 'cross_provider'
+                                  ? 'Cross-Provider Ultra-Saver Active'
+                                  : 'Disabled'}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                            Zero extra LLM calls: instant greeting replies ($0), 24h persistent cache, dynamic output budgets, sliding history trimming, and Auto-mode complexity routing.
+                          </p>
+                        </div>
+                      </div>
+                      {settings && (
+                        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-white/90 dark:bg-[#0B0E17] border border-slate-200 dark:border-[#1E2436] shrink-0">
+                          {(
+                            [
+                              { id: 'same_family', label: 'Same-Family' },
+                              { id: 'cross_provider', label: 'Ultra-Saver' },
+                              { id: 'off', label: 'Off' },
+                            ] as const
+                          ).map((opt) => {
+                            const active = (settings.smartBrainMode ?? 'same_family') === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={savingSmartBrain}
+                                onClick={() => void handleQuickSmartBrainChange(opt.id)}
+                                className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                                  active
+                                    ? 'bg-[#4F6BFF] text-white shadow-xs'
+                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-6 shrink-0">
-                      <div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Est. API Saved</p>
-                        <p className="font-mono text-base font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
-                          ${smartBrainStats.totalSavedUsd.toFixed(4)}
-                        </p>
+                    {smartBrainStats && (
+                      <div className="flex flex-wrap items-center gap-6 pt-3 border-t border-emerald-200/70 dark:border-emerald-900/40">
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Est. API Saved</p>
+                          <p className="font-mono text-base font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                            ${smartBrainStats.totalSavedUsd.toFixed(4)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Model Switches</p>
+                          <p className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                            {smartBrainStats.modelSwitches.toLocaleString()}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">$0 Instant / Cache Hits</p>
+                          <p className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                            {smartBrainStats.cacheHits.toLocaleString()}
+                            <span className="ml-1.5 text-[11px] font-normal text-slate-500">
+                              ({smartBrainStats.cachedEntries} cached)
+                            </span>
+                          </p>
+                        </div>
                       </div>
-                      <div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Model Switches</p>
-                        <p className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                          {smartBrainStats.modelSwitches.toLocaleString()}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">$0 Instant / Cache Hits</p>
-                        <p className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                          {smartBrainStats.cacheHits.toLocaleString()}
-                          <span className="ml-1.5 text-[11px] font-normal text-slate-500">
-                            ({smartBrainStats.cachedEntries} cached)
-                          </span>
-                        </p>
-                      </div>
-                    </div>
+                    )}
                   </div>
                 )}
 
@@ -4393,6 +4474,52 @@ export function AdminDashboard({
                     <p className="mt-1 text-xs text-slate-500">
                       All switches below take effect immediately across the public app and AI API endpoints.
                     </p>
+                  </div>
+
+                  {/* Zero-Cost AI Smart Brain Highlight Control */}
+                  <div
+                    data-testid="admin-smart-brain-settings-card"
+                    className="rounded-xl border border-[#4F6BFF]/30 bg-[#4F6BFF]/[0.04] dark:bg-[#4F6BFF]/[0.07] p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-lg bg-[#4F6BFF]/15 text-[#3B5BFF] dark:text-[#8BA1FF] inline-flex items-center justify-center shrink-0">
+                        <Brain className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-950 dark:text-white">
+                          Zero-Cost AI Smart Brain (Cost Optimizer)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Runs locally in &lt;1ms with zero extra API calls. Auto-adjusts output tokens, history window, repeat cache ($0), and Auto-mode model tier. Manual model picks are never overridden.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-white dark:bg-[#0B0E17] border border-slate-200 dark:border-[#242B3E] shrink-0">
+                      {(
+                        [
+                          { id: 'same_family', label: 'Same-Family (Rec.)' },
+                          { id: 'cross_provider', label: 'Cross-Provider Saver' },
+                          { id: 'off', label: 'Off' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.smartBrainMode ?? 'same_family') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={savingSmartBrain}
+                            onClick={() => void handleQuickSmartBrainChange(opt.id)}
+                            className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                              active
+                                ? 'bg-[#4F6BFF] text-white'
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171C2C]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* App Icon & Logo Downloads */}

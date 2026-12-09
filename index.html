@@ -8,7 +8,7 @@
     />
     <meta name="theme-color" content="#ffffff" />
     <meta name="msapplication-navbutton-color" content="#ffffff" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -16,21 +16,25 @@
     <script>
       (function () {
         try {
-          var t = window.localStorage.getItem('zelora_theme');
-          if (t === 'dark') {
-            var r = document.documentElement;
-            r.classList.add('dark');
-            r.style.colorScheme = 'dark';
-            r.style.backgroundColor = '#212121';
-            var m1 = document.querySelector('meta[name="theme-color"]');
-            if (m1) m1.setAttribute('content', '#212121');
-            var m2 = document.querySelector('meta[name="msapplication-navbutton-color"]');
-            if (m2) m2.setAttribute('content', '#212121');
-            var m3 = document.querySelector('meta[name="color-scheme"]');
-            if (m3) m3.setAttribute('content', 'dark');
-            var m4 = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-            if (m4) m4.setAttribute('content', 'black-translucent');
-          }
+          var mode = window.localStorage.getItem('sostaai_theme_mode');
+          var prefersDark =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = mode === 'dark' || (mode !== 'light' && prefersDark);
+          var theme = isDark ? 'dark' : 'light';
+          var bg = isDark ? '#212121' : '#ffffff';
+          var r = document.documentElement;
+          r.classList.toggle('dark', isDark);
+          r.style.colorScheme = theme;
+          r.style.backgroundColor = bg;
+          var m1 = document.querySelector('meta[name="theme-color"]');
+          if (m1) m1.setAttribute('content', bg);
+          var m2 = document.querySelector('meta[name="msapplication-navbutton-color"]');
+          if (m2) m2.setAttribute('content', bg);
+          var m3 = document.querySelector('meta[name="color-scheme"]');
+          if (m3) m3.setAttribute('content', theme);
+          var m4 = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+          if (m4) m4.setAttribute('content', isDark ? 'black-translucent' : 'default');
         } catch (e) {}
       })();
     </script>
@@ -41,6 +45,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
     <link rel="icon" type="image/png" sizes="1024x1024" href="/pwa-icon-1024x1024.png" />
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
     <link rel="preload" as="image" href="/sostaai-mark.png" />
     <style>
       #zelora-boot-splash {
@@ -67,6 +72,7 @@
         animation: zelora-boot-pulse 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
       }
       html.dark #zelora-boot-card {
+        background-color: #2a2a2a;
         box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.08);
       }
       #zelora-boot-card img {

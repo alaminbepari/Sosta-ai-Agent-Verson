@@ -481,14 +481,14 @@ async function streamOpenAICompatible(
 
   // If OpenRouter rejects with 402 due to max_tokens exceeding remaining credit budget,
   // automatically retry once with the safe affordable token budget.
-  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
+  for (let creditRetry = 0; creditRetry < 3 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
     const errText = await response.text().catch(() => '');
     const affordableBudget = parseOpenRouterAffordableTokens(errText);
     const nextCap =
       affordableBudget && affordableBudget < currentMaxTokens
         ? affordableBudget
-        : currentMaxTokens > 1024
-        ? Math.max(1024, Math.floor(currentMaxTokens / 2))
+        : currentMaxTokens > 384
+        ? Math.max(384, Math.floor(currentMaxTokens / 2))
         : null;
     if (nextCap && nextCap < currentMaxTokens) {
       currentMaxTokens = nextCap;
@@ -1309,53 +1309,68 @@ export async function enhanceVideoPromptWithOpenRouter(params: {
     .filter(Boolean)
     .join('\n');
 
-  const instruction = [
+  const systemInstruction = [
     'You are an award-winning cinematography director specializing in AI video generation prompts.',
     'Rewrite the user idea (which may be in Bangla, Banglish, or English) into ONE rich, vivid, production-ready English video prompt (2-4 sentences, max 450 characters).',
     'Include specific subject action, camera movement, lens/framing, lighting, atmosphere, and natural audio mood.',
     'Output ONLY the final enhanced prompt text with no quotes, markdown, labels, or explanation.',
-    hints ? `\nUser studio controls:\n${hints}` : '',
-    `\nUser idea: ${params.prompt.trim()}`,
-  ].join('\n');
+  ].join(' ');
 
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      'HTTP-Referer': process.env.APP_URL || 'https://sosta-ai.ai.studio',
-      'X-Title': 'SostaAI',
-    },
-    body: JSON.stringify({
-      model: 'openai/gpt-6-luna',
-      messages: [{ role: 'user', content: instruction }],
-      max_tokens: 300,
-    }),
-  });
+  const userPrompt = [
+    hints ? `User studio controls:\n${hints}` : '',
+    `User idea: ${params.prompt.trim()}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  if (!response.ok) {
-    const rawErr = await response.text().catch(() => '');
-    throw new Error(parseFriendlyProviderError(rawErr || `OpenRouter HTTP ${response.status}`, 'chat'));
+  const candidateAttempts: Array<{ modelKey: string; timeoutMs: number }> = [
+    { modelKey: 'openai/gpt-6-luna', timeoutMs: 18_000 },
+    { modelKey: 'openrouter/free', timeoutMs: 18_000 },
+    { modelKey: 'google/gemini-3.1-flash-lite-preview', timeoutMs: 18_000 },
+  ];
+
+  let lastErrorMsg = 'Could not enhance prompt right now.';
+
+  for (const candidate of candidateAttempts) {
+    try {
+      const result = await streamOpenAICompatible(
+        {
+          providerSlug: 'openrouter',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          envKeyName: 'OPENROUTER_API_KEY',
+          modelKey: candidate.modelKey,
+          systemInstruction,
+          messages: [{ role: 'user', content: userPrompt }],
+          maxOutputTokens: 1200,
+          maxRetries: 0,
+          signal: AbortSignal.timeout(candidate.timeoutMs),
+          onChunk: () => {},
+        },
+        apiKey
+      );
+      const cleaned = result.fullText
+        .trim()
+        .replace(/^["'`]+|["'`]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .slice(0, 1200);
+      if (cleaned) {
+        return { enhancedPrompt: cleaned };
+      }
+    } catch (err) {
+      lastErrorMsg =
+        err instanceof Error && err.name !== 'TimeoutError'
+          ? err.message
+          : 'The prompt enhancer timed out. Please try again.';
+    }
   }
 
-  const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const cleaned = (payload.choices?.[0]?.message?.content ?? '')
-    .trim()
-    .replace(/^["'`]+|["'`]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .slice(0, 1200);
-  if (!cleaned) {
-    throw new Error('Could not enhance prompt right now.');
-  }
-  return { enhancedPrompt: cleaned };
+  throw new Error(lastErrorMsg);
 }
 
 
 export type GeminiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
-async function transcribeAudioViaOpenRouter(params: {
+export async function transcribeAudioViaOpenRouter(params: {
   audioBase64: string;
   mimeType: string;
   prompt: string;
@@ -1785,14 +1800,14 @@ async function completeOpenAiWithTools(
     }
   }
 
-  for (let creditRetry = 0; creditRetry < 2 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
+  for (let creditRetry = 0; creditRetry < 3 && !response.ok && response.status === 402 && params.providerSlug === 'openrouter'; creditRetry++) {
     const errText = await response.text().catch(() => '');
     const affordable = parseOpenRouterAffordableTokens(errText);
     const nextCap =
       affordable && affordable < maxTokens
         ? affordable
-        : maxTokens > 1024
-        ? Math.max(1024, Math.floor(maxTokens / 2))
+        : maxTokens > 384
+        ? Math.max(384, Math.floor(maxTokens / 2))
         : null;
     if (nextCap && nextCap < maxTokens) {
       maxTokens = nextCap;

@@ -1,53 +1,38 @@
-# SostaAI — Android TWA (Trusted Web Activity) Build Guide
+# SostaAI — Android TWA (Trusted Web Activity) Configuration
 
-SostaAI is configured for **Android Trusted Web Activity (TWA)** with:
-- Fullscreen standalone launch (no Chrome URL bar once Digital Asset Links are verified)
-- **60–120Hz native Chromium refresh-rate rendering** with GPU-composited animations & smooth scroll
-- Android home-screen app shortcuts (`New Chat`, `Image Studio`, `Video Studio`)
-- Android system **Share Target** (share text or links from any app directly into SostaAI)
-- Dynamic Digital Asset Links endpoint at `/.well-known/assetlinks.json`
-
----
-
-## Option A — Fastest: Generate Signed APK & Play Store AAB with PWABuilder (2 Minutes, No Local SDK)
-
-1. Deploy/publish SostaAI (so your public HTTPS URL is live, e.g. `https://your-domain.com`).
-2. Open [https://www.pwabuilder.com](https://www.pwabuilder.com) and enter your live SostaAI HTTPS URL.
-3. Click **Package for Stores** → **Android (Google Play)** → **Generate Package**.
-4. Confirm:
-   - **Package ID:** `com.sostaai.app`
-   - **App Name:** `SostaAI`
-   - **Display Mode:** `Standalone`
-   - **Signing Key:** New (save the `.keystore` file and passwords safely!).
-5. Download the ZIP — it contains:
-   - `app-release-signed.apk` (install directly on Android phones)
-   - `app-release-bundle.aab` (upload to Google Play Console)
-   - `assetlinks.json` (contains your SHA-256 fingerprint)
+SostaAI is pre-configured and packaged for **Android Trusted Web Activity (TWA)** with:
+- **Package ID:** `com.sostaai.app`
+- **Primary Host:** `https://sosta-ai.ai.studio`
+- **Additional Trusted Origins:** `https://ais-dev-knz6mpyfh57od5jjieehaq-969201858634.asia-northeast1.run.app`, `https://ais-pre-knz6mpyfh57od5jjieehaq-969201858634.asia-northeast1.run.app`
+- **Signing SHA-256 Fingerprint (Default):** `BC:E7:B0:E0:F6:6C:84:C1:A1:77:4F:7F:57:A3:01:C0:27:76:87:F3:E7:FD:F9:DB:DC:C4:F5:DC:43:AA:BE:6C`
+- **Signed APK Download:** `/api/android-apk` (`public/downloads/SostaAI-Android.apk`)
+- **Web App Manifest:** `/manifest.webmanifest` (`/manifest.json`)
+- **Digital Asset Links:** `/.well-known/assetlinks.json`
+- **Android Home-Screen Shortcuts:** `New Chat` (`/?view=chat`), `Image Studio` (`/?view=images`), `Video Studio` (`/?view=videos`)
+- **Android System Share Target:** `/?share=1` (accepts shared titles, text, and URLs directly into SostaAI)
 
 ---
 
-## Option B — CLI Build with Google Bubblewrap (Local Machine)
+## Deploying Fullscreen TWA (No Chrome URL Bar)
 
+1. Publish/deploy SostaAI so `https://sosta-ai.ai.studio/.well-known/assetlinks.json` and `/manifest.webmanifest` are publicly reachable.
+2. Verify `/.well-known/assetlinks.json` returns `package_name: "com.sostaai.app"` and fingerprint `BC:E7:B0:E0:F6:6C:84:C1:A1:77:4F:7F:57:A3:01:C0:27:76:87:F3:E7:FD:F9:DB:DC:C4:F5:DC:43:AA:BE:6C`.
+3. Download and install `SostaAI-Android.apk` from `/api/android-apk` (or use the in-app **Download Android App** action).
+
+---
+
+## Customizing Signing Keys or Rebuilding with Bubblewrap
+
+To override the package name or add additional SHA-256 fingerprints (for example, a Google Play App Signing key):
+```env
+ANDROID_TWA_PACKAGE_NAME=com.sostaai.app
+ANDROID_TWA_SHA256_FINGERPRINTS=BC:E7:B0:E0:F6:6C:84:C1:A1:77:4F:7F:57:A3:01:C0:27:76:87:F3:E7:FD:F9:DB:DC:C4:F5:DC:43:AA:BE:6C,AA:BB:CC:...
+```
+
+To rebuild locally with Bubblewrap CLI:
 ```bash
 npm install -g @bubblewrap/cli
 cd android-twa
 bubblewrap update
 bubblewrap build
 ```
-
-This outputs `app-release-signed.apk` and `app-release-bundle.aab` in `android-twa/`.
-
----
-
-## Final Step: Remove the Chrome URL Bar (Digital Asset Links Verification)
-
-1. Copy your **SHA-256 certificate fingerprint** from PWABuilder's `assetlinks.json` (or from **Google Play Console → Setup → App signing → App signing key certificate**).
-2. Add it to your SostaAI server environment variables / Secrets:
-   ```env
-   ANDROID_TWA_PACKAGE_NAME=com.sostaai.app
-   ANDROID_TWA_SHA256_FINGERPRINTS=AA:BB:CC:...:FF
-   ```
-   *(You can put multiple comma-separated fingerprints — e.g. both your upload key for direct APK testing and your Google Play App Signing key for Play Store installs.)*
-3. Verify your live endpoint returns your package name and fingerprint:
-   `https://<your-domain>/.well-known/assetlinks.json`
-4. Launch the Android app — SostaAI opens **100% fullscreen like a native Android app at 60–120Hz**.

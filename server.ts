@@ -8,6 +8,7 @@ import { authRouter } from './server/routes/authRoutes';
 import { workspaceRouter } from './server/routes/workspaceRoutes';
 import { adminRouter } from './server/routes/adminRoutes';
 import { verifySameOriginMutation } from './server/security';
+import { SOSTAAI_WEB_MANIFEST } from './shared/pwaManifest';
 import { buildAssetLinksPayload } from './shared/twaUtils';
 import { isMethodDowngradedApiPath } from './src/lib/apiRetryUtils';
 import {
@@ -54,6 +55,13 @@ async function startServer() {
     res.json(payload);
   });
 
+  // Web App Manifest for PWA installability & Android TWA / Bubblewrap
+  app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(SOSTAAI_WEB_MANIFEST);
+  });
+
   // API routes
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'sostaai' });
@@ -63,8 +71,6 @@ async function startServer() {
     const candidates = [
       path.resolve(process.cwd(), 'public/downloads/SostaAI-Android.apk'),
       path.resolve(process.cwd(), 'dist/downloads/SostaAI-Android.apk'),
-      path.resolve(process.cwd(), 'public/downloads/Zelora-AI-Android.apk'),
-      path.resolve(process.cwd(), 'dist/downloads/Zelora-AI-Android.apk'),
     ];
     const apkPath = candidates.find((candidate) => fs.existsSync(candidate));
     if (!apkPath) {

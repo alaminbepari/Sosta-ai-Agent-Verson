@@ -64,6 +64,7 @@ import {
   routeVideoGeneration,
   resolveProviderApiKey,
   synthesizeSpeechWithGemini,
+  transcribeAudioViaOpenRouter,
   transcribeAudioWithGemini,
 } from '../aiRouter';
 import {
@@ -203,7 +204,11 @@ workspaceRouter.get('/public/catalog', (_req, res) => {
       tagline: settings.tagline || 'One Workspace. Multiple AI Models.',
       supportEmail: settings.supportEmail || 'support@sostaai.com',
     },
-    runtimeConfig: publicRuntimeConfig,
+    runtimeConfig: {
+      ...publicRuntimeConfig,
+      voiceServerAvailable:
+        isProviderActiveBySlug('google') && isProviderEnvConfigured('GEMINI_API_KEY'),
+    },
     bdtRate: getManualPaymentConfig().bdtRate,
   });
 });
@@ -2045,9 +2050,14 @@ workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (r
     return;
   }
 
-  if (!resolveProviderApiKey('GEMINI_API_KEY') && !resolveProviderApiKey('OPENROUTER_API_KEY')) {
+  const googleVoiceReady =
+    isProviderActiveBySlug('google') && Boolean(resolveProviderApiKey('GEMINI_API_KEY'));
+  const openrouterVoiceReady =
+    isProviderActiveBySlug('openrouter') && Boolean(resolveProviderApiKey('OPENROUTER_API_KEY'));
+
+  if (!googleVoiceReady && !openrouterVoiceReady) {
     res.status(503).json({
-      error: 'Voice transcription requires GEMINI_API_KEY or OPENROUTER_API_KEY on the server.',
+      error: 'Voice transcription is unavailable until an active voice provider is configured.',
     });
     return;
   }
@@ -2055,10 +2065,17 @@ workspaceRouter.post('/voice/transcribe', optionalAuth, voiceRateLimit, async (r
   const normalizedMime = normalizeAudioMimeType(parsed.data.mimeType);
 
   try {
-    const result = await transcribeAudioWithGemini({
-      audioBase64: parsed.data.audioBase64,
-      mimeType: normalizedMime,
-    });
+    const result = googleVoiceReady
+      ? await transcribeAudioWithGemini({
+          audioBase64: parsed.data.audioBase64,
+          mimeType: normalizedMime,
+        })
+      : await transcribeAudioViaOpenRouter({
+          audioBase64: parsed.data.audioBase64,
+          mimeType: normalizedMime,
+          prompt:
+            'Automatically detect the spoken language(s) and transcribe this audio verbatim in its exact original language without translating or adding commentary. Output only the spoken transcript. If there is only silence or background noise with no speech, output an empty string.',
+        });
     const langInfo = detectLanguageMetadata(result.transcript);
     res.json({
       transcript: result.transcript,
@@ -2100,9 +2117,9 @@ workspaceRouter.post('/voice/speak', optionalAuth, voiceRateLimit, async (req, r
     return;
   }
 
-  if (!resolveProviderApiKey('GEMINI_API_KEY')) {
+  if (!isProviderActiveBySlug('google') || !resolveProviderApiKey('GEMINI_API_KEY')) {
     res.status(503).json({
-      error: 'Neural speech output requires GEMINI_API_KEY; using browser speech fallback.',
+      error: 'Neural speech output requires an active Google Gemini provider; using browser speech fallback.',
     });
     return;
   }

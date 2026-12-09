@@ -13,6 +13,7 @@ interface InlineDictationBarProps {
   onTranscribed: (transcript: string, languageLabel: string) => void;
   onCancel: () => void;
   onError: (message: string) => void;
+  voiceServerAvailable?: boolean;
 }
 
 const BAR_COUNT = 28;
@@ -24,6 +25,7 @@ interface BrowserSpeechRec {
   onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
   onerror: (() => void) | null;
   start: () => void;
+  stop: () => void;
   abort: () => void;
 }
 
@@ -75,6 +77,7 @@ export function InlineDictationBar({
   onTranscribed,
   onCancel,
   onError,
+  voiceServerAvailable = true,
 }: InlineDictationBarProps) {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -133,6 +136,15 @@ export function InlineDictationBar({
     cancelledRef.current = false;
 
     const startRecording = async () => {
+      const SpeechRec = getSpeechRecCtor();
+      if (!voiceServerAvailable && !SpeechRec) {
+        onError(
+          'Voice dictation requires Chrome/Edge speech recognition while Google Gemini voice is disabled.'
+        );
+        onCancel();
+        return;
+      }
+
       if (
         typeof navigator === 'undefined' ||
         !navigator.mediaDevices?.getUserMedia ||
@@ -262,7 +274,7 @@ export function InlineDictationBar({
       cancelledRef.current = true;
       cleanupMedia();
     };
-  }, [cleanupMedia, onCancel, onError]);
+  }, [cleanupMedia, onCancel, onError, voiceServerAvailable]);
 
   const handleCancel = () => {
     cancelledRef.current = true;
@@ -300,12 +312,31 @@ export function InlineDictationBar({
       }
     });
 
+    // Flush SpeechRecognition gracefully before releasing hardware so short utterances finish
+    if (!voiceServerAvailable && previewRecRef.current) {
+      try {
+        previewRecRef.current.stop();
+        await new Promise((r) => window.setTimeout(r, 180));
+      } catch {
+        // ignore
+      }
+    }
+
     const fallbackTranscript = safeTrim(previewTranscriptRef.current);
 
-    // Release mic immediately after stop while Gemini transcribes
+    // Release mic immediately after stop while transcribing
     cleanupMedia();
 
     if (cancelledRef.current || !activeRef.current) return;
+
+    if (!voiceServerAvailable) {
+      if (fallbackTranscript) {
+        onTranscribed(fallbackTranscript, 'Auto');
+      } else {
+        onCancel();
+      }
+      return;
+    }
 
     if (!blob || blob.size < 300) {
       if (fallbackTranscript) {

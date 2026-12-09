@@ -11,7 +11,12 @@ import {
   verifySslCommerzValidationPayload,
 } from '../../shared/billingLogic';
 import { parseBase64DataUrl, parseByteRangeHeader } from '../../server/mediaUtils';
-import { parseStoredTheme, resolveInitialTheme } from './themeUtils';
+import {
+  parseStoredTheme,
+  parseStoredThemePreference,
+  resolveEffectiveTheme,
+  resolveInitialTheme,
+} from './themeUtils';
 import { shouldAutoScrollOnStreamUpdate } from './viewportUtils';
 
 test('verifySslCommerzValidationPayload accepts exact valid BDT payment', () => {
@@ -121,6 +126,15 @@ test('themeUtils parses and resolves persisted themes safely', () => {
   assert.equal(resolveInitialTheme('dark'), 'dark');
   assert.equal(resolveInitialTheme(null, 'light'), 'light');
   assert.equal(resolveInitialTheme('unknown', 'dark'), 'dark');
+
+  assert.equal(parseStoredThemePreference('system'), 'system');
+  assert.equal(parseStoredThemePreference('dark'), 'dark');
+  assert.equal(parseStoredThemePreference('light'), 'light');
+  assert.equal(parseStoredThemePreference('invalid'), null);
+  assert.equal(resolveEffectiveTheme('system', 'dark'), 'dark');
+  assert.equal(resolveEffectiveTheme('system', 'light'), 'light');
+  assert.equal(resolveEffectiveTheme('light', 'dark'), 'light');
+  assert.equal(resolveEffectiveTheme('dark', 'light'), 'dark');
 });
 
 test('shouldAutoScrollOnStreamUpdate respects manual scroll-up during streaming', () => {

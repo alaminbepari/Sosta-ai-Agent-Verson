@@ -260,7 +260,9 @@ export async function runAgenticLoop(
       messages: conversationMsgs,
       systemInstruction,
       tools,
-      maxOutputTokens: Math.min(4096, Math.max(1536, params.maxOutputTokens)),
+      maxOutputTokens: isCodingMode
+        ? Math.min(4096, Math.max(1536, params.maxOutputTokens))
+        : Math.min(2048, Math.max(768, params.maxOutputTokens)),
       maxRetries: params.maxRetries,
       signal: params.signal,
     });

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AlertCircle, CheckCircle2, RefreshCw, Wrench, X } from 'lucide-react';
@@ -29,13 +29,23 @@ import {
   ensureFirestoreUserProfile,
   subscribeAppSettings,
 } from './lib/firestoreSync';
-import { readPersistedTheme, savePersistedTheme } from './lib/themeUtils';
+import {
+  applyThemeToDocument,
+  getSystemTheme,
+  readThemePreference,
+  resolveEffectiveTheme,
+  savePersistedTheme,
+  saveThemePreference,
+  type AppTheme,
+  type ThemePreference,
+} from './lib/themeUtils';
 import { pageRouteVariants } from './lib/motionConfig';
 import { AuthView } from './components/AuthView';
 import { UserWorkspace } from './components/UserWorkspace';
 import { AdminPortalGate } from './components/AdminPortalGate';
+import { lazyWithRetry } from './lib/lazyWithRetry';
 
-const AdminDashboard = lazy(() =>
+const AdminDashboard = lazyWithRetry(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
 );
 import { LegalPageView, type LegalDocType } from './components/LegalPageView';
@@ -61,7 +71,11 @@ function getPathForLegalDoc(doc: LegalDocType): string {
 }
 
 export default function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => readPersistedTheme('light'));
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readThemePreference('system')
+  );
+  const [systemTheme, setSystemTheme] = useState<AppTheme>(() => getSystemTheme());
+  const theme: AppTheme = resolveEffectiveTheme(themePreference, systemTheme);
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
   const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() =>
     isAdminPortalPath(window.location.pathname)
@@ -112,34 +126,50 @@ export default function App() {
   useEffect(() => {
     themeRef.current = theme;
     savePersistedTheme(theme);
-    const root = document.documentElement;
-    const bgColor = theme === 'dark' ? '#212121' : '#ffffff';
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-    root.style.colorScheme = theme;
-    root.style.backgroundColor = bgColor;
-    document.body.style.backgroundColor = bgColor;
-
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', bgColor);
-    }
-    const metaNavButton = document.querySelector('meta[name="msapplication-navbutton-color"]');
-    if (metaNavButton) {
-      metaNavButton.setAttribute('content', bgColor);
-    }
-    const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
-    if (metaColorScheme) {
-      metaColorScheme.setAttribute('content', theme);
-    }
-    const metaStatusBar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (metaStatusBar) {
-      metaStatusBar.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
-    }
+    applyThemeToDocument(theme);
   }, [theme]);
+
+  useEffect(() => {
+    const syncSystemTheme = () => {
+      setSystemTheme(getSystemTheme());
+    };
+    syncSystemTheme();
+
+    const mql =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+
+    if (mql) {
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', syncSystemTheme);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(syncSystemTheme);
+      }
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncSystemTheme();
+      }
+    };
+    window.addEventListener('focus', syncSystemTheme);
+    window.addEventListener('pageshow', syncSystemTheme);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+
+    return () => {
+      if (mql) {
+        if (typeof mql.removeEventListener === 'function') {
+          mql.removeEventListener('change', syncSystemTheme);
+        } else if (typeof mql.removeListener === 'function') {
+          mql.removeListener(syncSystemTheme);
+        }
+      }
+      window.removeEventListener('focus', syncSystemTheme);
+      window.removeEventListener('pageshow', syncSystemTheme);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+    };
+  }, []);
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -331,7 +361,16 @@ export default function App() {
     return () => setOnUnauthorizedHandler(null);
   }, [isAdminPortal]);
 
-  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  const handleSelectThemePreference = useCallback((nextPref: ThemePreference) => {
+    setThemePreference(nextPref);
+    saveThemePreference(nextPref);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    const nextTheme: AppTheme = themeRef.current === 'dark' ? 'light' : 'dark';
+    setThemePreference(nextTheme);
+    saveThemePreference(nextTheme);
+  }, []);
 
   const openAuthModal = (mode: 'login' | 'register' = 'login', reason?: string) => {
     setAuthModal({
@@ -587,8 +626,10 @@ export default function App() {
                   firebaseUid={firebaseUid}
                   siteName={branding.siteName}
                   theme={theme}
+                  themePreference={themePreference}
                   runtimeConfig={runtimeConfig}
                   onToggleTheme={toggleTheme}
+                  onChangeThemePreference={handleSelectThemePreference}
                   onUserUpdated={setUser}
                   onLogout={() => void handleLogout()}
                   onOpenAuth={openAuthModal}
