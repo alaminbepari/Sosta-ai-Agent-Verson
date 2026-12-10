@@ -1961,11 +1961,7 @@ export function ChatInterface({
             </span>
           )
         ) : (
-          <span className="tabular-nums hidden sm:inline">
-            {user.quotaStatus
-              ? `${user.planName} · ${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} chats left today`
-              : user.planName}
-          </span>
+          <span className="hidden sm:inline">{user.planName} Plan</span>
         )}
       </p>
     </div>
@@ -2075,11 +2071,6 @@ export function ChatInterface({
             </>
           ) : (
             <>
-              <span className="hidden md:inline text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA] px-2">
-                {user.quotaStatus
-                  ? `${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} today`
-                  : user.planName}
-              </span>
               {conversation && (
                 <button
                   type="button"

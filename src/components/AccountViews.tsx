@@ -65,6 +65,68 @@ import { ModelSelectorDropdown } from './ModelSelectorDropdown';
 import { BkashBrandIcon, NagadBrandIcon } from './PaymentBrandIcons';
 import { PWAInstallButton } from './PWAInstallButton';
 
+/* ===================== CIRCULAR QUOTA RING ===================== */
+function QuotaProgressCircle({
+  percent,
+  label,
+  strokeClass,
+  trackClass = 'text-slate-200 dark:text-[#1A2033]',
+  subLabel = 'Remaining',
+}: {
+  percent: number;
+  label: string;
+  strokeClass: string;
+  trackClass?: string;
+  subLabel?: string;
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const radius = 29;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3.5 flex items-center gap-3.5">
+      <div className="relative w-[72px] h-[72px] shrink-0 flex items-center justify-center">
+        <svg className="w-[72px] h-[72px] -rotate-90" viewBox="0 0 72 72" aria-hidden="true">
+          <circle
+            cx="36"
+            cy="36"
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="6"
+            className={trackClass}
+          />
+          <circle
+            cx="36"
+            cy="36"
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="6"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            className={`${strokeClass} transition-[stroke-dashoffset] duration-500 ease-out`}
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center leading-none">
+          <span className="font-mono text-[13px] font-bold text-slate-950 dark:text-white tabular-nums">
+            {clamped}%
+          </span>
+        </div>
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{label}</p>
+        <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+          {clamped}% left
+        </p>
+        <p className="mt-0.5 text-[10.5px] text-slate-400 dark:text-slate-500">{subLabel}</p>
+      </div>
+    </div>
+  );
+}
+
 /* ===================== USAGE & QUOTAS VIEW ===================== */
 export function UsageCreditsView({
   user,
@@ -707,66 +769,24 @@ export function SubscriptionBillingView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Today&apos;s Chat</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs ? formatResetCountdown(qs.windows.dailyResetsAtIso) : '24h'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.dailyChatRemaining.toLocaleString()} / ${qs.dailyChatLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-[#4F6BFF] transition-all"
-                      style={{ width: `${dailyChatPct}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Weekly Auto-Reset</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs ? formatResetCountdown(qs.windows.weeklyResetsAtIso) : '7d'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.weeklyChatRemaining.toLocaleString()} / ${qs.weeklyChatLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-emerald-500 transition-all"
-                      style={{ width: `${weeklyChatPct}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E17] border border-slate-200/70 dark:border-[#1B2030] p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Monthly Images</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      {qs && qs.monthlyVideosLimit > 0
-                        ? `${qs.monthlyVideosRemaining}/${qs.monthlyVideosLimit} vid`
-                        : qs
-                          ? `${qs.dailyImagesRemaining}/${qs.dailyImagesLimit} today`
-                          : 'Monthly'}
-                    </span>
-                  </div>
-                  <p className="font-mono text-sm font-bold text-slate-950 dark:text-white tabular-nums">
-                    {qs ? `${qs.monthlyImagesRemaining.toLocaleString()} / ${qs.monthlyImagesLimit.toLocaleString()}` : 'Ready'}{' '}
-                    <span className="text-[11px] font-normal text-slate-500">left</span>
-                  </p>
-                  <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#1A2033] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-indigo-500 transition-all"
-                      style={{ width: `${monthlyImgPct}%` }}
-                    />
-                  </div>
-                </div>
+                <QuotaProgressCircle
+                  percent={dailyChatPct}
+                  label="Today's Chat"
+                  strokeClass="text-[#4F6BFF]"
+                  subLabel="Daily allowance"
+                />
+                <QuotaProgressCircle
+                  percent={weeklyChatPct}
+                  label="Weekly Auto-Reset"
+                  strokeClass="text-emerald-500"
+                  subLabel="Weekly pool"
+                />
+                <QuotaProgressCircle
+                  percent={monthlyImgPct}
+                  label="Monthly Images"
+                  strokeClass="text-indigo-500"
+                  subLabel="Studio allowance"
+                />
               </div>
             </div>
 
