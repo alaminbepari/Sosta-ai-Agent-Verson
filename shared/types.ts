@@ -1,4 +1,7 @@
 import type { AgentStepEvent } from './agentPipeline';
+import type { PlanQuotaLimits, UserQuotaStatus } from './quotaPolicy';
+
+export type { PlanQuotaLimits, UserQuotaStatus };
 
 export type UserRole = 'user' | 'admin';
 export type UserStatus = 'active' | 'suspended';
@@ -40,6 +43,7 @@ export interface UserProfile {
   hasPassword?: boolean;
   createdAt: string;
   adminPortalPath?: string;
+  quotaStatus?: UserQuotaStatus;
 }
 
 export interface AttachmentPayload {
@@ -136,6 +140,7 @@ export interface AIModelRecord {
   minPlanTier: number;
   isActive: boolean;
   assignedFamilyId?: string | null;
+  logoUrl?: string | null;
   accessibleOnCurrentPlan?: boolean;
 }
 
@@ -152,6 +157,7 @@ export interface SubscriptionPlanRecord {
   maxOutputTokens: number;
   maxFileSizeMb: number;
   dailyRequestLimit: number;
+  quotaLimits?: PlanQuotaLimits;
   features: string[];
   tierLevel: number;
   isActive: boolean;
@@ -274,6 +280,17 @@ export interface RuntimeConfigMap {
   openrouterProfitMarginPercent?: number;
   smartBrainMode?: 'same_family' | 'cross_provider' | 'off';
   providerFamilyVisibility?: Record<string, boolean>;
+  providerFamilyBranding?: Record<
+    string,
+    {
+      label?: string;
+      shortLabel?: string;
+      subtitle?: string;
+      logoUrl?: string | null;
+      badgeText?: string | null;
+      badgeColor?: string | null;
+    }
+  >;
   promoCampaign?: PromoCampaignConfig;
 }
 

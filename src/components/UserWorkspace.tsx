@@ -62,6 +62,12 @@ import {
   calculateManualBdtAmount,
 } from '../../shared/manualPaymentLogic';
 import {
+  getPlanTotalDailyChat,
+  getPlanTotalWeeklyChat,
+  parsePlanQuotaLimits,
+  type UserQuotaStatus,
+} from '../../shared/quotaPolicy';
+import {
   parseAndroidLaunchIntent,
   stripAndroidLaunchParams,
 } from '../../shared/twaUtils';
@@ -478,10 +484,18 @@ export function UserWorkspace({
     setMobileMenuOpen(false);
   };
 
-  const handleConversationSynced = async (conversationId: string, newCreditsBalance?: number) => {
+  const handleConversationSynced = async (
+    conversationId: string,
+    newCreditsBalance?: number,
+    newQuotaStatus?: UserQuotaStatus
+  ) => {
     if (!user) return;
-    if (typeof newCreditsBalance === 'number') {
-      onUserUpdated({ ...user, creditsBalance: newCreditsBalance });
+    if (typeof newCreditsBalance === 'number' || newQuotaStatus) {
+      onUserUpdated({
+        ...user,
+        ...(typeof newCreditsBalance === 'number' ? { creditsBalance: newCreditsBalance } : {}),
+        ...(newQuotaStatus ? { quotaStatus: newQuotaStatus } : {}),
+      });
     }
     await loadConversations(searchQuery, activeProjectId);
     await loadProjects();
@@ -622,7 +636,7 @@ export function UserWorkspace({
         coding: 'Code Studio',
         subscription: 'Plans & Pricing',
         settings: 'Settings',
-        usage: 'Usage & Credits',
+        usage: 'Usage & Quotas',
         billing: 'Billing History',
         profile: 'Profile',
       };
@@ -1217,8 +1231,10 @@ export function UserWorkspace({
                   <p className="text-[13px] font-semibold text-[#0D0D0D] dark:text-white truncate">
                     {user.name}
                   </p>
-                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate">
-                    {user.planName} · {user.creditsBalance.toLocaleString()} credits
+                  <p className="text-[11.5px] text-[#6B6B6B] dark:text-[#A1A1AA] truncate tabular-nums">
+                    {user.quotaStatus
+                      ? `${user.planName} · ${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} chats today`
+                      : user.planName}
                   </p>
                 </div>
                 {!isPremiumUser && (
@@ -1237,7 +1253,7 @@ export function UserWorkspace({
                   className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-[#1F1F1F] dark:text-[#ECECEC] hover:bg-[#F2F2F2] dark:hover:bg-[#333333] transition-colors"
                 >
                   <BarChart3 className="w-4 h-4 text-[#5C5C5C] dark:text-[#A1A1AA]" />
-                  <span>Usage &amp; Credits</span>
+                  <span>Usage &amp; Quotas</span>
                 </button>
                 <button
                   type="button"
@@ -1543,6 +1559,7 @@ export function UserWorkspace({
                   videoStudioEnabled={canUseVideos}
                   guestChatEnabled={canUseGuestChat}
                   providerFamilyVisibility={runtimeConfig?.providerFamilyVisibility}
+                  providerFamilyBranding={runtimeConfig?.providerFamilyBranding}
                   initialDraft={sharedDraft}
                   onInitialDraftConsumed={() => setSharedDraft(null)}
                 />
@@ -1560,8 +1577,13 @@ export function UserWorkspace({
                     videoEnabled={canUseVideos}
                     user={user}
                     models={models}
-                    onCreditsUpdated={(bal) =>
-                      user && onUserUpdated({ ...user, creditsBalance: bal })
+                    onCreditsUpdated={(bal, qs) =>
+                      user &&
+                      onUserUpdated({
+                        ...user,
+                        creditsBalance: bal,
+                        ...(qs ? { quotaStatus: qs } : {}),
+                      })
                     }
                     onOpenUpgrade={() => setSection('subscription')}
                     onOpenAuth={onOpenAuth}
@@ -1810,7 +1832,7 @@ export function UserWorkspace({
 
           {section === 'usage' && user && (
             <div className="flex-1 min-h-0 flex flex-col">
-              {secondaryHeader('Usage & Credits')}
+              {secondaryHeader('Usage & Quotas')}
               <div className="flex-1 min-h-0">
                 <Suspense fallback={LazyViewFallback}>
                   <UsageCreditsView user={user} onUserUpdated={onUserUpdated} />
@@ -1869,7 +1891,7 @@ export function UserWorkspace({
                               : 'text-[#6B6B6B] dark:text-[#A1A1AA]'
                           }`}
                         >
-                          Yearly (Save 20%)
+                          Yearly (2 Mo Free)
                         </button>
                       </div>
                     </div>
@@ -1893,13 +1915,12 @@ export function UserWorkspace({
                       </div>
                     )}
 
-                    <motion.div
-                      variants={staggerContainerVariants}
-                      initial="initial"
-                      animate="animate"
-                      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5"
-                    >
-                      {publicPlans.map((plan) => {
+                    {(() => {
+                      const guestStudentPlans = publicPlans.filter((p) => p.tierLevel <= 2);
+                      const guestProPlans = publicPlans.filter((p) => p.tierLevel >= 3);
+                      const splitPublic = guestStudentPlans.length > 0 && guestProPlans.length > 0;
+
+                      const renderPublicCard = (plan: SubscriptionPlanRecord) => {
                         const pricing = calculatePlanEffectivePricing(plan, activePromo);
                         const effectiveCycleUsd =
                           publicBillingCycle === 'yearly'
@@ -1913,90 +1934,176 @@ export function UserWorkspace({
                           publicBillingCycle === 'yearly'
                             ? pricing.yearlyEffectiveUsd / 12
                             : pricing.monthlyEffectiveUsd;
-                        const originalMonthlyEquivalent =
-                          publicBillingCycle === 'yearly'
-                            ? pricing.yearlyOriginalUsd / 12
-                            : pricing.monthlyOriginalUsd;
                         const bdtTotal =
                           effectiveCycleUsd > 0
                             ? calculateManualBdtAmount(effectiveCycleUsd, publicBdtRate)
                             : 0;
+                        const bdtMonthly =
+                          effectiveMonthlyEquivalent > 0
+                            ? calculateManualBdtAmount(effectiveMonthlyEquivalent, publicBdtRate)
+                            : 0;
+                        const isPopular =
+                          plan.slug === 'student-pro' || plan.slug === 'pro' || plan.tierLevel === 2;
+                        const categoryLabel =
+                          plan.tierLevel === 0
+                            ? 'Free Tier'
+                            : plan.tierLevel === 1
+                              ? 'Starter · Everyday AI'
+                              : plan.tierLevel === 2
+                                ? 'Pro · Most Popular'
+                                : plan.tierLevel === 3
+                                  ? 'Business · Pro Trio AI'
+                                  : 'Agency · Flagship Trio';
 
                         return (
-                        <motion.div
-                          key={plan.id}
-                          variants={staggerItemVariants}
-                          className={`zelora-interactive-card rounded-3xl border p-6 flex flex-col justify-between ${
-                            plan.slug === 'pro'
-                              ? 'border-[#0D0D0D] dark:border-white bg-[#FAFAFA] dark:bg-[#1A1A1A] hover:shadow-md'
-                              : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121] hover:shadow-sm'
-                          }`}
-                        >
-                          <div>
-                            <div className="flex items-start justify-between gap-2">
-                              <h2 className="font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
-                                {plan.name}
-                              </h2>
-                              {activeDiscountPct > 0 && pricing.badgeText && (
-                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0">
-                                  {pricing.badgeText}
-                                </span>
-                              )}
-                            </div>
-                            <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
-                              {plan.targetAudience}
-                            </p>
-                            <div className="mt-5 flex items-baseline gap-1.5 flex-wrap">
-                              <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
-                                ${formatUsdPrice(effectiveMonthlyEquivalent)}
-                              </span>
-                              <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">/mo</span>
-                              {activeDiscountPct > 0 && (
-                                <span className="font-mono text-xs line-through text-[#8E8E93] tabular-nums">
-                                  ${formatUsdPrice(originalMonthlyEquivalent)}/mo
-                                </span>
-                              )}
-                            </div>
-                            {bdtTotal > 0 && (
-                              <p className="mt-0.5 text-[11px] font-mono text-[#E2136E] dark:text-[#FF5C9E] tabular-nums">
-                                ≈ ৳{bdtTotal.toLocaleString()} BDT/
-                                {publicBillingCycle === 'yearly' ? 'yr' : 'mo'}
-                              </p>
-                            )}
-                            <p className="mt-1 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
-                              {plan.monthlyCredits.toLocaleString()} credits/mo ·{' '}
-                              {plan.dailyRequestLimit} req/day
-                            </p>
-                            <ul className="mt-5 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
-                              {plan.features.map((feat, i) => (
-                                <li key={i} className="flex items-start gap-2">
-                                  <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#0D0D0D] dark:text-white" />
-                                  <span>{feat}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenAuth(
-                                'register',
-                                `Create a free account to get started with the ${plan.name} plan.`
-                              )
-                            }
-                            className={`mt-6 w-full py-2.5 px-4 rounded-full text-xs font-semibold transition-colors ${
-                              plan.slug === 'pro'
-                                ? 'bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D]'
-                                : 'border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                          <motion.div
+                            key={plan.id}
+                            variants={staggerItemVariants}
+                            className={`zelora-interactive-card rounded-2xl border p-6 flex flex-col justify-between ${
+                              isPopular
+                                ? 'border-[#4F6BFF] bg-[#4F6BFF]/[0.03] dark:bg-[#4F6BFF]/[0.08] ring-1 ring-[#4F6BFF]/25 shadow-md'
+                                : 'border-[#E5E5E5] dark:border-[#323232] bg-white dark:bg-[#212121] hover:shadow-sm'
                             }`}
                           >
-                            {plan.monthlyPriceUsd === 0 ? 'Start for free' : `Choose ${plan.name}`}
-                          </button>
-                        </motion.div>
+                            <div>
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#4F6BFF] dark:text-[#8BA1FF]">
+                                    {categoryLabel}
+                                  </p>
+                                  <h2 className="mt-0.5 font-display text-lg font-bold text-[#0D0D0D] dark:text-white">
+                                    {plan.name}
+                                  </h2>
+                                </div>
+                                {activeDiscountPct > 0 && pricing.badgeText && (
+                                  <span className="text-[10.5px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                                    {pricing.badgeText}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                {plan.targetAudience}
+                              </p>
+                              <div className="mt-4 pt-4 border-t border-[#EFEFEF] dark:border-[#2F2F2F]">
+                                {effectiveCycleUsd <= 0 ? (
+                                  <div className="flex items-baseline gap-1.5">
+                                    <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
+                                      ৳0
+                                    </span>
+                                    <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                      Free forever
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div className="flex items-baseline gap-1.5 flex-wrap">
+                                      <span className="font-display text-3xl font-bold tabular-nums text-[#0D0D0D] dark:text-white">
+                                        ৳
+                                        {(publicBillingCycle === 'yearly'
+                                          ? bdtMonthly
+                                          : bdtTotal
+                                        ).toLocaleString()}
+                                      </span>
+                                      <span className="text-xs text-[#6B6B6B] dark:text-[#A1A1AA]">
+                                        /mo
+                                      </span>
+                                    </div>
+                                    <p className="mt-0.5 text-[11px] font-mono text-[#6B6B6B] dark:text-[#A1A1AA] tabular-nums">
+                                      ${formatUsdPrice(effectiveMonthlyEquivalent)} USD/mo
+                                      {publicBillingCycle === 'yearly' &&
+                                        ` · ৳${bdtTotal.toLocaleString()}/yr`}
+                                    </p>
+                                  </>
+                                )}
+                              </div>
+                              {(() => {
+                                const q = parsePlanQuotaLimits(
+                                  plan.quotaLimits,
+                                  plan.slug,
+                                  plan.tierLevel
+                                );
+                                return (
+                                  <p className="mt-2.5 text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#B4B4B4]">
+                                    {getPlanTotalDailyChat(q).toLocaleString()} chats/day ·{' '}
+                                    {getPlanTotalWeeklyChat(q).toLocaleString()}/wk reset ·{' '}
+                                    {q.monthlyImages.toLocaleString()} images/mo
+                                    {q.monthlyVideos > 0 ? ` · ${q.monthlyVideos.toLocaleString()} videos/mo` : ''}
+                                  </p>
+                                );
+                              })()}
+                              <ul className="mt-4 space-y-2.5 text-xs text-[#3D3D3D] dark:text-[#D4D4D8]">
+                                {plan.features.map((feat, i) => (
+                                  <li key={i} className="flex items-start gap-2">
+                                    <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#4F6BFF]" />
+                                    <span>{feat}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenAuth(
+                                  'register',
+                                  `Sign in or create an account to purchase ${plan.name}.`
+                                )
+                              }
+                              className={`mt-6 w-full min-h-[44px] py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors ${
+                                isPopular
+                                  ? 'bg-[#4F6BFF] text-white hover:bg-[#3E58E8]'
+                                  : plan.monthlyPriceUsd === 0
+                                    ? 'border border-[#D9D9D9] dark:border-[#424242] text-[#0D0D0D] dark:text-white hover:bg-[#F5F5F5] dark:hover:bg-[#2F2F2F]'
+                                    : 'bg-[#0D0D0D] text-white hover:bg-[#262626] dark:bg-white dark:text-[#0D0D0D] dark:hover:bg-slate-200'
+                              }`}
+                            >
+                              {plan.monthlyPriceUsd === 0
+                                ? 'Start for Free'
+                                : `Purchase ${plan.name} · ৳${bdtTotal.toLocaleString()}`}
+                            </button>
+                          </motion.div>
                         );
-                      })}
-                    </motion.div>
+                      };
+
+                      if (!splitPublic) {
+                        return (
+                          <motion.div
+                            variants={staggerContainerVariants}
+                            initial="initial"
+                            animate="animate"
+                            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5"
+                          >
+                            {publicPlans.map(renderPublicCard)}
+                          </motion.div>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-8">
+                          <motion.div
+                            variants={staggerContainerVariants}
+                            initial="initial"
+                            animate="animate"
+                            className="grid grid-cols-1 md:grid-cols-3 gap-5"
+                          >
+                            {guestStudentPlans.map(renderPublicCard)}
+                          </motion.div>
+                          <div className="space-y-3">
+                            <p className="text-xs font-semibold uppercase tracking-wide text-[#6B6B6B] dark:text-[#A1A1AA]">
+                              Business &amp; Agency Plans · Full 3-AI Trio Agent
+                            </p>
+                            <motion.div
+                              variants={staggerContainerVariants}
+                              initial="initial"
+                              animate="animate"
+                              className="grid grid-cols-1 md:grid-cols-2 gap-5"
+                            >
+                              {guestProPlans.map(renderPublicCard)}
+                            </motion.div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>

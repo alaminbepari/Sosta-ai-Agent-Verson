@@ -607,23 +607,55 @@ export async function runSafeFetchUrl(
   }
 
   try {
-    const response = await fetch(rawUrl.trim(), {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'SostaAI-Agent/1.0 (+https://sostaai.local)',
-        Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5',
-      },
-      redirect: 'follow',
-      signal: signal ?? AbortSignal.timeout(10000),
-    });
+    let currentUrl = rawUrl.trim();
+    let response: Response | null = null;
+    const maxRedirects = 5;
 
-    // Re-check final URL after redirects for SSRF safety
-    if (response.url && !isAllowedProviderBaseUrl(response.url).valid) {
-      return {
-        ok: false,
-        url: rawUrl,
-        error: 'Blocked redirect to non-public or non-HTTPS address.',
-      };
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      if (!isAllowedProviderBaseUrl(currentUrl).valid) {
+        return {
+          ok: false,
+          url: rawUrl,
+          error: 'Blocked redirect to non-public or non-HTTPS address.',
+        };
+      }
+      const nextResp = await fetch(currentUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'SostaAI-Agent/1.0 (+https://sostaai.local)',
+          Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5',
+        },
+        redirect: 'manual',
+        signal: signal ?? AbortSignal.timeout(10000),
+      });
+
+      if (nextResp.status >= 300 && nextResp.status < 400) {
+        const location = nextResp.headers.get('location');
+        if (!location || hop === maxRedirects) {
+          return {
+            ok: false,
+            url: rawUrl,
+            error: 'Too many redirects or missing redirect target.',
+          };
+        }
+        try {
+          currentUrl = new URL(location, currentUrl).toString();
+        } catch {
+          return {
+            ok: false,
+            url: rawUrl,
+            error: 'Invalid redirect URL.',
+          };
+        }
+        continue;
+      }
+
+      response = nextResp;
+      break;
+    }
+
+    if (!response) {
+      return { ok: false, url: rawUrl, error: 'Unable to fetch URL.' };
     }
 
     if (!response.ok) {

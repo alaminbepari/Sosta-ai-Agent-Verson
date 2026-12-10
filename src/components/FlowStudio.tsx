@@ -1,7 +1,10 @@
 import { useCallback, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { Clapperboard, Image as ImageIcon, Sparkles } from 'lucide-react';
 import type { AIModelRecord, UserProfile } from '../../shared/types';
+import type { UserQuotaStatus } from '../../shared/quotaPolicy';
 import { getAuthToken } from '../lib/api';
+import { NATIVE_SPRING, nativeTabPanelVariants } from '../lib/motionConfig';
 import { ImageStudio } from './ImageStudio';
 import { VideoStudio, type PendingVideoStartFrame } from './VideoStudio';
 
@@ -14,7 +17,7 @@ interface FlowStudioProps {
   videoEnabled: boolean;
   user: UserProfile | null;
   models: AIModelRecord[];
-  onCreditsUpdated: (newBalance: number) => void;
+  onCreditsUpdated: (newBalance: number, quotaStatus?: UserQuotaStatus) => void;
   onOpenUpgrade: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
 }
@@ -126,7 +129,7 @@ export function FlowStudio({
           role="tablist"
           aria-label="Media Studio mode"
           data-testid="flow-studio-tabs"
-          className="inline-flex items-center p-1 rounded-full border border-[#E2E2E2] dark:border-[#36363A] bg-white dark:bg-[#262629] shadow-2xs mx-auto sm:mx-0"
+          className="relative inline-flex items-center p-1 rounded-full border border-[#E2E2E2] dark:border-[#36363A] bg-white dark:bg-[#262629] shadow-2xs mx-auto sm:mx-0"
         >
           {imageEnabled && (
             <button
@@ -135,12 +138,19 @@ export function FlowStudio({
               aria-selected={effectiveTab === 'images'}
               data-testid="flow-tab-images"
               onClick={() => onTabChange('images')}
-              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer ${
+              className={`relative z-10 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                 effectiveTab === 'images'
-                  ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] shadow-xs'
+                  ? 'text-white dark:text-[#0D0D0D]'
                   : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
               }`}
             >
+              {effectiveTab === 'images' && (
+                <motion.span
+                  layoutId="flow-studio-active-pill"
+                  transition={NATIVE_SPRING}
+                  className="absolute inset-0 -z-10 rounded-full bg-[#0D0D0D] dark:bg-white shadow-xs"
+                />
+              )}
               <ImageIcon className="w-3.5 h-3.5 shrink-0" />
               <span>Create Image</span>
             </button>
@@ -152,12 +162,19 @@ export function FlowStudio({
               aria-selected={effectiveTab === 'videos'}
               data-testid="flow-tab-videos"
               onClick={() => onTabChange('videos')}
-              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer ${
+              className={`relative z-10 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                 effectiveTab === 'videos'
-                  ? 'bg-[#0D0D0D] text-white dark:bg-white dark:text-[#0D0D0D] shadow-xs'
+                  ? 'text-white dark:text-[#0D0D0D]'
                   : 'text-[#5C5C5C] dark:text-[#A1A1AA] hover:text-[#0D0D0D] dark:hover:text-white'
               }`}
             >
+              {effectiveTab === 'videos' && (
+                <motion.span
+                  layoutId="flow-studio-active-pill"
+                  transition={NATIVE_SPRING}
+                  className="absolute inset-0 -z-10 rounded-full bg-[#0D0D0D] dark:bg-white shadow-xs"
+                />
+              )}
               <Clapperboard className="w-3.5 h-3.5 shrink-0" />
               <span>Create Video</span>
             </button>
@@ -170,28 +187,39 @@ export function FlowStudio({
         </span>
       </div>
 
-      {/* Unified canvas content (keeps both modes fast inside one screen) */}
-      <div className="flex-1 min-h-0">
-        {effectiveTab === 'images' ? (
-          <ImageStudio
-            user={user}
-            models={models}
-            onCreditsUpdated={onCreditsUpdated}
-            onOpenUpgrade={onOpenUpgrade}
-            onOpenAuth={onOpenAuth}
-            onAnimateInVideo={videoEnabled ? (item) => void handleAnimateInVideo(item) : undefined}
-          />
-        ) : (
-          <VideoStudio
-            user={user}
-            models={models}
-            onCreditsUpdated={onCreditsUpdated}
-            onOpenUpgrade={onOpenUpgrade}
-            onOpenAuth={onOpenAuth}
-            pendingStartFrame={pendingFrame}
-            onPendingStartFrameConsumed={() => setPendingFrame(null)}
-          />
-        )}
+      {/* Unified canvas content with fluid spring tab transitions */}
+      <div className="flex-1 min-h-0 overflow-hidden">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={effectiveTab}
+            variants={nativeTabPanelVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="h-full min-h-0"
+          >
+            {effectiveTab === 'images' ? (
+              <ImageStudio
+                user={user}
+                models={models}
+                onCreditsUpdated={onCreditsUpdated}
+                onOpenUpgrade={onOpenUpgrade}
+                onOpenAuth={onOpenAuth}
+                onAnimateInVideo={videoEnabled ? (item) => void handleAnimateInVideo(item) : undefined}
+              />
+            ) : (
+              <VideoStudio
+                user={user}
+                models={models}
+                onCreditsUpdated={onCreditsUpdated}
+                onOpenUpgrade={onOpenUpgrade}
+                onOpenAuth={onOpenAuth}
+                pendingStartFrame={pendingFrame}
+                onPendingStartFrameConsumed={() => setPendingFrame(null)}
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
       </div>
     </div>
   );

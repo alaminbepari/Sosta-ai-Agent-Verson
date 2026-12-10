@@ -213,7 +213,7 @@ export function injectQuery(url) {
 `);
       });
     }
-    const vite = await createViteServer({
+    const viteServerPromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
@@ -221,21 +221,27 @@ export function injectQuery(url) {
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
-  }
-
-  try {
-    const previewPort = await startLocalPreviewRuntimeServer(
-      Number(process.env.PREVIEW_PORT || 3100)
-    );
-    console.log(`SostaAI preview runtime listening on http://localhost:${previewPort}`);
-  } catch (err) {
-    console.warn('Preview runtime port binding skipped:', err instanceof Error ? err.message : err);
+    viteServerPromise.catch((err) => {
+      console.error('Failed to initialize Vite middleware:', err);
+    });
+    app.use((req, res, next) => {
+      viteServerPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   }
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`SostaAI server listening on http://localhost:${port}`);
   });
+
+  startLocalPreviewRuntimeServer(Number(process.env.PREVIEW_PORT || 3100))
+    .then((previewPort) => {
+      console.log(`SostaAI preview runtime listening on http://localhost:${previewPort}`);
+    })
+    .catch((err) => {
+      console.warn('Preview runtime port binding skipped:', err instanceof Error ? err.message : err);
+    });
 }
 
 startServer().catch((err) => {

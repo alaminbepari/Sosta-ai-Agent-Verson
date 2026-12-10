@@ -8,11 +8,11 @@ import {
   calculateOpenRouterCredits,
   calculatePlanEffectivePricing,
   canAccessModel,
-  checkDailyRequestQuota,
   estimateProviderCostUsd,
   estimateTokenCount,
   evaluateGuestChatQuota,
   isGuestEligibleModel,
+  parseFriendlyProviderError,
   trimConversationHistoryForCost,
   validateAttachmentLimits,
   validateStudioModelAvailability,
@@ -41,7 +41,12 @@ import {
   validateTrxId,
 } from '../../shared/manualPaymentLogic';
 import { isModelVisibleForFamilySettings } from '../../shared/providerFamilies';
-import { selectCodingAgentTrio, type AgentStageEvent, type AgentStepEvent } from '../../shared/agentPipeline';
+import {
+  selectCodingAgentTrio,
+  shouldActivateTrioAgent,
+  type AgentStageEvent,
+  type AgentStepEvent,
+} from '../../shared/agentPipeline';
 import { runAgenticLoop } from '../agentEngine';
 import { runWritingAgentPipeline } from '../writingAgent';
 import { runSmartBrainDecision } from '../../shared/smartBrain';
@@ -54,6 +59,7 @@ import {
   getPromoCampaignConfig,
   getRuntimeConfig,
   getSystemSettings,
+  getTrioAgentConfig,
 } from '../db';
 import {
   buildModeSystemInstruction,
@@ -74,10 +80,18 @@ import {
   stripMarkdownForSpeech,
 } from '../../src/lib/voiceUtils';
 import {
-  adjustCreditsAtomic,
-  deductCreditsAtomic,
   refreshUserBillingCycleIfDue,
 } from '../creditService';
+import {
+  checkUserQuotaBeforeAction,
+  getUserQuotaStatus,
+} from '../quotaService';
+import {
+  classifyChatModelQuotaTier,
+  getImageQuotaWeight,
+  parsePlanQuotaLimits,
+  stripInternalQuotaFields,
+} from '../../shared/quotaPolicy';
 import {
   activateVerifiedSubscriptionPayment,
   executeAndVerifyBkashPayment,
@@ -122,8 +136,11 @@ const manualPaymentRateLimit = createRateLimiter({
 });
 
 function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
+  const planId = String(r.id);
+  const tierLevel = Number(r.tier_level);
+  const parsedQuota = parsePlanQuotaLimits(r.quota_limits_json, planId, tierLevel);
   return {
-    id: String(r.id),
+    id: planId,
     slug: String(r.slug),
     name: String(r.name),
     targetAudience: String(r.target_audience ?? ''),
@@ -135,8 +152,9 @@ function mapPlanRow(r: Record<string, unknown>): SubscriptionPlanRecord {
     maxOutputTokens: Number(r.max_output_tokens),
     maxFileSizeMb: Number(r.max_file_size_mb),
     dailyRequestLimit: Number(r.daily_request_limit),
+    quotaLimits: stripInternalQuotaFields(parsedQuota),
     features: JSON.parse(String(r.features_json || '[]')),
-    tierLevel: Number(r.tier_level),
+    tierLevel,
     isActive: Boolean(r.is_active),
     updatedAt: String(r.updated_at),
   };
@@ -168,6 +186,7 @@ function mapModelRow(
     minPlanTier: Number(r.min_plan_tier),
     isActive: Boolean(r.is_active),
     assignedFamilyId: r.assigned_family_id ? String(r.assigned_family_id) : null,
+    logoUrl: r.logo_url ? String(r.logo_url) : null,
   };
   if (plan) {
     model.accessibleOnCurrentPlan = canAccessModel(plan, model).allowed;
@@ -234,16 +253,6 @@ function enforceMaintenanceGate(
     return true;
   }
   return false;
-}
-
-function getDailyUserRequestCount(userId: string): number {
-  const todayStart = new Date();
-  todayStart.setUTCHours(0, 0, 0, 0);
-  return (
-    db
-      .prepare('SELECT COUNT(*) as c FROM usage_logs WHERE user_id = ? AND created_at >= ?')
-      .get(userId, todayStart.toISOString()) as { c: number }
-  ).c;
 }
 
 function composeSystemInstruction(
@@ -344,12 +353,13 @@ async function runCodingAgentTrioPipeline(params: {
   primaryModel: AIModelRecord;
   agentSteps: AgentStepEvent[];
 }> {
-  const [architect, builder, reviewer] = params.trioMembers;
+  const architect = params.trioMembers.find((m) => m.stage === 'architect');
+  const builder = params.trioMembers.find((m) => m.stage === 'builder');
+  const reviewer = params.trioMembers.find((m) => m.stage === 'reviewer');
   let totalInput = 0;
   let totalOutput = 0;
   let totalCostUsd = 0;
   let blueprint = '';
-  let builderDraft = '';
 
   const trackCost = (
     model: AIModelRecord,
@@ -431,8 +441,11 @@ async function runCodingAgentTrioPipeline(params: {
 
   const collectedSteps: AgentStepEvent[] = [];
 
-  // Stage 2: Autonomous Agent Builder + Self-Healing Verification (Claude Builder / Reviewer)
+  // Stage 2: Autonomous Agent Builder + Self-Healing Verification
   const activeAgentMember = builder || reviewer || architect;
+  if (!activeAgentMember) {
+    throw new Error('No active AI coding model is available for the multi-agent pipeline.');
+  }
   const activeRow = params.rowByModelId.get(activeAgentMember.model.id);
   if (!activeRow) {
     throw new Error('No active AI coding model is available for the multi-agent pipeline.');
@@ -655,7 +668,17 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
   });
   const effectiveGuestMode: 'chat' | 'writing' | 'coding' =
     guestIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
-  const isGuestTrio = effectiveGuestMode === 'coding' && parsed.data.agentMode === 'trio';
+  const trioConfig = getTrioAgentConfig();
+  const guestTrioDecision = shouldActivateTrioAgent({
+    config: trioConfig,
+    requestedAgentMode: parsed.data.agentMode,
+    effectiveMode: effectiveGuestMode,
+    originalMode: parsed.data.mode,
+    prompt: parsed.data.content,
+    isGuest: true,
+    hasExistingCodingArtifacts: guestHasExistingCoding,
+  });
+  const isGuestTrio = guestTrioDecision.active;
   const guestCandidateRows =
     (parsed.data.autoMode && runtime.smartBrainMode !== 'off') || isGuestTrio
       ? (db
@@ -664,7 +687,7 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
                     p.env_key_name, p.is_active as provider_active, p.max_retries
              FROM ai_models m
              JOIN ai_providers p ON p.id = m.provider_id
-             WHERE m.is_active = 1 AND p.is_active = 1 AND m.min_plan_tier = 0`
+             WHERE m.is_active = 1 AND p.is_active = 1${isGuestTrio ? '' : ' AND m.min_plan_tier = 0'}`
           )
           .all() as Array<Record<string, unknown>>)
       : [modelRow];
@@ -827,12 +850,15 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
       .map((h) => h.content);
 
     if (isGuestTrio) {
-      const guestRowMap = new Map(visibleGuestCandidates.map((c) => [c.model.id, c.row]));
+      const allGuestActive = guestCandidateRows.map((r) => ({ row: r, model: mapModelRow(r) }));
+      const guestRowMap = new Map(allGuestActive.map((c) => [c.model.id, c.row]));
       guestRowMap.set(model.id, effectiveModelRow);
       const trioMembers = selectCodingAgentTrio({
-        candidateModels: visibleGuestCandidates.map((c) => c.model),
+        candidateModels: allGuestActive.map((c) => c.model),
         fallbackModel: model,
         isGuest: true,
+        trioConfig,
+        enabledStages: guestTrioDecision.enabledStages,
       });
       result = await runCodingAgentTrioPipeline({
         trioMembers,
@@ -952,8 +978,12 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     });
     res.end();
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'AI generation failed.';
-    sendEvent('error', { error: message });
+    const rawMessage = err instanceof Error ? err.message : 'AI generation failed.';
+    console.error('[Guest Stream Error]', rawMessage.slice(0, 500));
+    const safeMessage = /disabled by the administrator|free guest chats/i.test(rawMessage)
+      ? rawMessage
+      : parseFriendlyProviderError(rawMessage, 'chat');
+    sendEvent('error', { error: safeMessage });
     res.end();
   }
 });
@@ -1369,15 +1399,6 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
   }
   const plan = mapPlanRow(planRow);
 
-  // Enforce daily request limit
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
-
   // Validate attachments against admin kill-switch & plan file size limits
   const attachments: AttachmentPayload[] = parsed.data.attachments ?? [];
   if (attachments.length > 0) {
@@ -1449,21 +1470,25 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     }
   }
 
-  const minRequiredCredits = 1;
-  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
-  const reservationKey = `reserve:${idempotencyKey}`;
-  const reservation = deductCreditsAtomic({
+  // Enforce 3-layer Daily + Weekly + Fair-Use Chat Quota before creating conversation/messages
+  const chatQuotaTier = classifyChatModelQuotaTier(model.minPlanTier);
+  const chatQuotaCheck = checkUserQuotaBeforeAction({
     userId,
-    amount: minRequiredCredits,
-    description: `${model.displayName} (${parsed.data.mode}) — base request reservation`,
-    idempotencyKey: reservationKey,
+    action: 'chat',
+    chatTier: chatQuotaTier,
   });
-  if (!reservation.ok) {
-    res.status(402).json({
-      error: `Insufficient credits (${userRow.credits_balance} left). This model requires at least ${minRequiredCredits} credit(s). Upgrade your plan or contact support.`,
+  if (!chatQuotaCheck.allowed) {
+    res.status(429).json({
+      code: chatQuotaCheck.code,
+      resetsAt: chatQuotaCheck.resetsAt,
+      error: chatQuotaCheck.error || `Quota limit reached for your ${plan.name} plan.`,
     });
     return;
   }
+
+  const minRequiredCredits = 0;
+  const idempotencyKey = parsed.data.idempotencyKey || `chat:${crypto.randomUUID()}`;
+  const reservationKey = `reserve:${idempotencyKey}`;
 
   // Ensure or create conversation
   const nowIso = new Date().toISOString();
@@ -1563,8 +1588,36 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     hasExistingCodingArtifacts: hasCodingHistory,
   });
   const effectiveAuthMode = authIntent.kind === 'coding' ? 'coding' : parsed.data.mode;
-
-  const isAuthTrio = effectiveAuthMode === 'coding' && parsed.data.agentMode === 'trio';
+  const authTrioConfig = getTrioAgentConfig();
+  const authTrioDecision = shouldActivateTrioAgent({
+    config: authTrioConfig,
+    requestedAgentMode: parsed.data.agentMode,
+    effectiveMode: effectiveAuthMode,
+    originalMode: parsed.data.mode,
+    prompt: parsed.data.content,
+    isGuest: false,
+    plan,
+    hasExistingCodingArtifacts: hasCodingHistory,
+  });
+  let isAuthTrio = authTrioDecision.active;
+  if (isAuthTrio) {
+    const trioQuotaCheck = checkUserQuotaBeforeAction({
+      userId,
+      action: 'trio',
+    });
+    if (!trioQuotaCheck.allowed) {
+      if (parsed.data.agentMode === 'trio') {
+        res.status(429).json({
+          code: trioQuotaCheck.code,
+          resetsAt: trioQuotaCheck.resetsAt,
+          error: trioQuotaCheck.error || `Trio Agent quota reached for your ${plan.name} plan.`,
+        });
+        return;
+      }
+      // Graceful fallback to built-in single agent when auto-detected Trio quota is exhausted
+      isAuthTrio = false;
+    }
+  }
   const candidateModelRows =
     (parsed.data.autoMode && runtimeCfg.smartBrainMode !== 'off') || isAuthTrio
       ? (db
@@ -1699,12 +1752,16 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         completedIso
       );
       db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(completedIso, conversationId);
+      const mediaWeight =
+        authIntent.kind === 'image'
+          ? getImageQuotaWeight({ modelId: mediaRes.model.id, modelKey: mediaRes.model.modelKey })
+          : 1;
       db.prepare(`
         INSERT OR IGNORE INTO usage_logs (
           id, user_id, conversation_id, model_id, provider_slug, mode,
           input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-          status, error_message, idempotency_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+          status, error_message, idempotency_key, quota_weight, is_trio, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'success', NULL, ?, ?, 0, ?)
       `).run(
         'usg-' + crypto.randomUUID(),
         userId,
@@ -1717,6 +1774,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         mediaRes.providerCostUsd,
         latencyMs,
         idempotencyKey,
+        mediaWeight,
         completedIso
       );
 
@@ -1727,6 +1785,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         outputTokens: 0,
         creditsUsed: mediaRes.creditsUsed,
         creditsBalance: mediaRes.creditsBalance,
+        quotaStatus: getUserQuotaStatus(userId),
         latencyMs,
         agentSteps: mediaRes.steps,
         generatedMedia: generatedMediaList,
@@ -1789,13 +1848,16 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         providerCostUsd: 0,
       };
     } else if (isAuthTrio) {
-      const authRowMap = new Map(visibleCandidates.map((c) => [c.model.id, c.row]));
+      const allAuthActive = candidateModelRows.map((r) => ({ row: r, model: mapModelRow(r, plan) }));
+      const authRowMap = new Map(allAuthActive.map((c) => [c.model.id, c.row]));
       authRowMap.set(effectiveModel.id, effectiveModelRow);
       const trioMembers = selectCodingAgentTrio({
-        candidateModels: visibleCandidates.map((c) => c.model),
+        candidateModels: allAuthActive.map((c) => c.model),
         fallbackModel: effectiveModel,
         plan,
         isGuest: false,
+        trioConfig: authTrioConfig,
+        enabledStages: authTrioDecision.enabledStages,
       });
       const trioRes = await runCodingAgentTrioPipeline({
         conversationId,
@@ -1937,22 +1999,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         ? Math.max(0, Number((baselineCostUsd - estimatedCostUsd).toFixed(6)))
         : 0;
 
-    const extraCredits = Math.max(0, creditsUsed - minRequiredCredits);
-    let finalBalance = reservation.balanceAfter;
-    let totalCharged = minRequiredCredits;
-
-    if (extraCredits > 0) {
-      const extraDeduction = deductCreditsAtomic({
-        userId,
-        amount: extraCredits,
-        description: `${effectiveModel.displayName} (${parsed.data.mode}) — ${result.inputTokens + result.outputTokens} tokens`,
-        idempotencyKey,
-      });
-      if (extraDeduction.ok) {
-        finalBalance = extraDeduction.balanceAfter;
-        totalCharged = minRequiredCredits + extraCredits;
-      }
-    }
+    const finalBalance = userRow.credits_balance;
+    const totalCharged = creditsUsed;
 
     const assistantMsgId = 'msg-' + crypto.randomUUID();
     const completedIso = new Date().toISOString();
@@ -1982,8 +2030,8 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
         status, error_message, idempotency_key,
         smart_brain_mode, smart_brain_reason, smart_brain_switched, smart_brain_cache_hit, smart_brain_saved_usd,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+        quota_weight, is_trio, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -2003,6 +2051,7 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       brain.switchedModel ? 1 : 0,
       servedZeroApiCost ? 1 : 0,
       smartBrainSavedUsd,
+      isAuthTrio ? 1 : 0,
       completedIso
     );
 
@@ -2013,21 +2062,19 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       outputTokens: result.outputTokens,
       creditsUsed: totalCharged,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
       agentSteps: result.agentSteps ?? [],
     });
     res.end();
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'AI generation failed.';
-    // Auto-refund the reserved base credits when generation fails
-    adjustCreditsAtomic({
-      userId,
-      delta: minRequiredCredits,
-      type: 'refund',
-      description: `Refund: ${model.displayName} (${parsed.data.mode}) failed`,
-      idempotencyKey: `refund:${reservationKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'AI generation failed.';
+    console.error('[Auth Stream Error]', rawMessage.slice(0, 500));
+    const safeMessage =
+      /disabled by the administrator|quota|limit|fair-use|resets in|upgrade/i.test(rawMessage)
+        ? rawMessage
+        : parseFriendlyProviderError(rawMessage, 'chat');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -2042,12 +2089,12 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
       model.providerSlug,
       parsed.data.mode,
       latencyMs,
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
 
-    sendEvent('error', { error: message });
+    sendEvent('error', { error: safeMessage });
     res.end();
   }
 });
@@ -2301,14 +2348,6 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
   }
   const plan = mapPlanRow(planRow);
 
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
-
   const modelRow = db
     .prepare(
       `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url, p.env_key_name, p.is_active as provider_active
@@ -2336,36 +2375,32 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
+  const imageWeight = getImageQuotaWeight({
+    modelId: model.id,
+    modelKey: model.modelKey,
+    imageSize: parsed.data.imageSize,
+  });
+  const imageQuotaCheck = checkUserQuotaBeforeAction({
+    userId,
+    action: 'image',
+    imageWeight,
+  });
+  if (!imageQuotaCheck.allowed) {
+    res.status(429).json({
+      code: imageQuotaCheck.code,
+      resetsAt: imageQuotaCheck.resetsAt,
+      error: imageQuotaCheck.error || `Image quota limit reached for your ${plan.name} plan.`,
+    });
+    return;
+  }
+
   const resolutionMultiplier =
     parsed.data.imageSize === '4K' ? 1.8 : parsed.data.imageSize === '2K' ? 1.4 : 1;
   const fallbackImageUnitUsd = Number(
     ((model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.04) * resolutionMultiplier).toFixed(4)
   );
-  const estimatedImageBilling = calculateOpenRouterCredits({
-    providerInputCostPer1m: 0,
-    providerOutputCostPer1m: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    fallbackUnitCostUsd: fallbackImageUnitUsd,
-    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
-  });
-  const costCredits = estimatedImageBilling.creditsUsed;
   const startedAt = Date.now();
   const idempotencyKey = parsed.data.idempotencyKey || `img:${crypto.randomUUID()}`;
-
-  // Reserve credits atomically BEFORE invoking the AI provider to prevent parallel-request bypass
-  const deduction = deductCreditsAtomic({
-    userId,
-    amount: costCredits,
-    description: `Image Generation (${model.displayName}, ${parsed.data.aspectRatio}${parsed.data.imageSize ? `, ${parsed.data.imageSize}` : ''})`,
-    idempotencyKey,
-  });
-  if (!deduction.ok) {
-    res.status(402).json({
-      error: `Insufficient credits. Image generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
-    });
-    return;
-  }
 
   try {
     const generated = await routeImageGeneration({
@@ -2388,35 +2423,8 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       fallbackUnitCostUsd: fallbackImageUnitUsd,
       retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
     });
-    let finalCreditsUsed = costCredits;
-    let finalBalance = deduction.balanceAfter;
-    if (generated.providerCostUsd && finalImageBilling.creditsUsed !== costCredits) {
-      const diff = finalImageBilling.creditsUsed - costCredits;
-      if (diff > 0) {
-        const extra = deductCreditsAtomic({
-          userId,
-          amount: diff,
-          description: `Image Generation reconciliation (${model.displayName})`,
-          idempotencyKey: `img-extra:${idempotencyKey}`,
-        });
-        if (extra.ok) {
-          finalCreditsUsed = finalImageBilling.creditsUsed;
-          finalBalance = extra.balanceAfter;
-        }
-      } else if (diff < 0) {
-        const refunded = adjustCreditsAtomic({
-          userId,
-          delta: Math.abs(diff),
-          type: 'refund',
-          description: `Image Generation price adjustment (${model.displayName})`,
-          idempotencyKey: `img-adj:${idempotencyKey}`,
-        });
-        if (refunded.ok) {
-          finalCreditsUsed = finalImageBilling.creditsUsed;
-          finalBalance = refunded.balanceAfter;
-        }
-      }
-    }
+    const finalCreditsUsed = finalImageBilling.creditsUsed;
+    const finalBalance = userRow.credits_balance;
 
     const latencyMs = Date.now() - startedAt;
     const nowIso = new Date().toISOString();
@@ -2474,8 +2482,8 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-        status, error_message, idempotency_key, created_at
-      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+        status, error_message, idempotency_key, quota_weight, is_trio, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'image', ?, 0, ?, ?, ?, 'success', NULL, ?, ?, 0, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -2486,6 +2494,7 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       finalImageBilling.providerCostUsd,
       latencyMs,
       idempotencyKey,
+      imageWeight,
       nowIso
     );
 
@@ -2497,18 +2506,14 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       revisedPrompt: generated.revisedPrompt,
       creditsUsed: finalCreditsUsed,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'Image generation failed.';
-    adjustCreditsAtomic({
-      userId,
-      delta: costCredits,
-      type: 'refund',
-      description: `Refund: Image Generation (${model.displayName}) failed`,
-      idempotencyKey: `refund:${idempotencyKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'Image generation failed.';
+    console.error('[Image Generation Error]', rawMessage.slice(0, 500));
+    const safeMessage = parseFriendlyProviderError(rawMessage, 'image');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -2522,11 +2527,11 @@ workspaceRouter.post('/images/generate', requireAuth, aiRateLimit, async (req, r
       model.providerSlug,
       estimateTokenCount(parsed.data.prompt),
       latencyMs,
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
-    res.status(502).json({ error: message });
+    res.status(502).json({ error: safeMessage });
   }
 });
 
@@ -2557,8 +2562,10 @@ workspaceRouter.post('/videos/enhance-prompt', requireAuth, aiRateLimit, async (
       : await enhanceVideoPromptWithOpenRouter(parsed.data);
     res.json(result);
   } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : 'Unable to enhance video prompt right now.';
+    console.error('[Video Enhance Error]', rawMessage.slice(0, 500));
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to enhance video prompt right now.',
+      error: parseFriendlyProviderError(rawMessage, 'video'),
     });
   }
 });
@@ -2616,17 +2623,9 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
   }
   const plan = mapPlanRow(planRow);
 
-  const dailyQuota = checkDailyRequestQuota(getDailyUserRequestCount(userId), plan.dailyRequestLimit);
-  if (!dailyQuota.allowed) {
-    res.status(429).json({
-      error: `Daily request limit (${dailyQuota.limit}) reached for your ${plan.name} plan.`,
-    });
-    return;
-  }
-
   const modelRow = db
     .prepare(
-      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.env_key_name, p.is_active as provider_active
+      `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url, p.env_key_name, p.is_active as provider_active
        FROM ai_models m
        JOIN ai_providers p ON p.id = m.provider_id
        WHERE m.id = ?`
@@ -2651,31 +2650,21 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
     return;
   }
 
-  const estimatedVideoBilling = calculateOpenRouterCredits({
-    providerInputCostPer1m: 0,
-    providerOutputCostPer1m: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
-    retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
-  });
-  const costCredits = estimatedVideoBilling.creditsUsed;
-  const startedAt = Date.now();
-  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
-
-  // Reserve credits atomically BEFORE invoking video generation to prevent parallel-request bypass
-  const deduction = deductCreditsAtomic({
+  const videoQuotaCheck = checkUserQuotaBeforeAction({
     userId,
-    amount: costCredits,
-    description: `Video Generation (${model.displayName}, ${parsed.data.aspectRatio}, ${parsed.data.duration})`,
-    idempotencyKey,
+    action: 'video',
   });
-  if (!deduction.ok) {
-    res.status(402).json({
-      error: `Insufficient credits. Video generation requires ${costCredits.toLocaleString()} credits (${userRow.credits_balance.toLocaleString()} available).`,
+  if (!videoQuotaCheck.allowed) {
+    res.status(429).json({
+      code: videoQuotaCheck.code,
+      resetsAt: videoQuotaCheck.resetsAt,
+      error: videoQuotaCheck.error || `Video quota limit reached for your ${plan.name} plan.`,
     });
     return;
   }
+
+  const startedAt = Date.now();
+  const idempotencyKey = parsed.data.idempotencyKey || `vid:${crypto.randomUUID()}`;
 
   const abortController = new AbortController();
   res.on('close', () => {
@@ -2700,13 +2689,6 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
     });
 
     if (abortController.signal.aborted || res.writableEnded) {
-      adjustCreditsAtomic({
-        userId,
-        delta: costCredits,
-        type: 'refund',
-        description: `Refund: Video Generation (${model.displayName}) canceled`,
-        idempotencyKey: `refund:${idempotencyKey}`,
-      });
       return;
     }
 
@@ -2719,35 +2701,8 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       fallbackUnitCostUsd: model.providerOutputCostPer1m > 0 ? model.providerOutputCostPer1m : 0.25,
       retailMultiplierOverride: MEDIA_RETAIL_MULTIPLIER,
     });
-    let finalCreditsUsed = costCredits;
-    let finalBalance = deduction.balanceAfter;
-    if (generated.providerCostUsd && finalVideoBilling.creditsUsed !== costCredits) {
-      const diff = finalVideoBilling.creditsUsed - costCredits;
-      if (diff > 0) {
-        const extra = deductCreditsAtomic({
-          userId,
-          amount: diff,
-          description: `Video Generation reconciliation (${model.displayName})`,
-          idempotencyKey: `vid-extra:${idempotencyKey}`,
-        });
-        if (extra.ok) {
-          finalCreditsUsed = finalVideoBilling.creditsUsed;
-          finalBalance = extra.balanceAfter;
-        }
-      } else if (diff < 0) {
-        const refunded = adjustCreditsAtomic({
-          userId,
-          delta: Math.abs(diff),
-          type: 'refund',
-          description: `Video Generation price adjustment (${model.displayName})`,
-          idempotencyKey: `vid-adj:${idempotencyKey}`,
-        });
-        if (refunded.ok) {
-          finalCreditsUsed = finalVideoBilling.creditsUsed;
-          finalBalance = refunded.balanceAfter;
-        }
-      }
-    }
+    const finalCreditsUsed = finalVideoBilling.creditsUsed;
+    const finalBalance = userRow.credits_balance;
 
     const latencyMs = Date.now() - startedAt;
     const nowIso = new Date().toISOString();
@@ -2809,8 +2764,8 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
         input_tokens, output_tokens, credits_used, estimated_cost_usd, latency_ms,
-        status, error_message, idempotency_key, created_at
-      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, ?, ?, ?, 'success', NULL, ?, ?)
+        status, error_message, idempotency_key, quota_weight, is_trio, created_at
+      ) VALUES (?, ?, NULL, ?, ?, 'video', ?, 0, ?, ?, ?, 'success', NULL, ?, 1, 0, ?)
     `).run(
       'usg-' + crypto.randomUUID(),
       userId,
@@ -2834,18 +2789,14 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       interactionId: generated.interactionId,
       creditsUsed: finalCreditsUsed,
       creditsBalance: finalBalance,
+      quotaStatus: getUserQuotaStatus(userId),
       latencyMs,
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const message = err instanceof Error ? err.message : 'Video generation failed.';
-    adjustCreditsAtomic({
-      userId,
-      delta: costCredits,
-      type: 'refund',
-      description: `Refund: Video Generation (${model.displayName}) ${abortController.signal.aborted ? 'canceled' : 'failed'}`,
-      idempotencyKey: `refund:${idempotencyKey}`,
-    });
+    const rawMessage = err instanceof Error ? err.message : 'Video generation failed.';
+    console.error('[Video Generation Error]', rawMessage.slice(0, 500));
+    const safeMessage = parseFriendlyProviderError(rawMessage, 'video');
     db.prepare(`
       INSERT OR IGNORE INTO usage_logs (
         id, user_id, conversation_id, model_id, provider_slug, mode,
@@ -2860,14 +2811,14 @@ workspaceRouter.post('/videos/generate', requireAuth, aiRateLimit, async (req, r
       estimateTokenCount(parsed.data.prompt),
       latencyMs,
       abortController.signal.aborted ? 'aborted' : 'error',
-      message.slice(0, 400),
+      rawMessage.slice(0, 400),
       idempotencyKey,
       new Date().toISOString()
     );
     if (abortController.signal.aborted || res.writableEnded) {
       return;
     }
-    res.status(502).json({ error: message });
+    res.status(502).json({ error: safeMessage });
   }
 });
 

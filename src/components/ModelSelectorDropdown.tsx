@@ -8,6 +8,7 @@ import {
   formatModelTriggerLabel,
   getNextDropdownIndex,
 } from '../lib/modelDropdownUtils';
+import { isSafeBrandLogoUrl } from '../lib/providerFamilyUtils';
 
 export interface ModelDropdownAutoOption {
   enabled: boolean;
@@ -327,6 +328,18 @@ export function ModelSelectorDropdown({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
+                        {model.logoUrl && isSafeBrandLogoUrl(model.logoUrl) && (
+                          <img
+                            src={model.logoUrl}
+                            alt=""
+                            aria-hidden="true"
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="w-4 h-4 rounded-[4px] object-cover shrink-0"
+                          />
+                        )}
                         <span
                           className={`text-[13.5px] truncate ${
                             isSelected

@@ -4,16 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
 import {SOSTAAI_WEB_MANIFEST} from './shared/pwaManifest.ts';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig(() => {
-  return {
-    plugins: [
-      react(),
-      tailwindcss(),
+export default defineConfig(async ({command}) => {
+  const buildPlugins = [];
+  if (command === 'build') {
+    const {VitePWA} = await import('vite-plugin-pwa');
+    buildPlugins.push(
       VitePWA({
         registerType: 'autoUpdate',
         useCredentials: true,
@@ -78,7 +77,31 @@ export default defineConfig(() => {
           enabled: false,
           type: 'classic',
         },
-      }),
+      })
+    );
+  } else {
+    buildPlugins.push({
+      name: 'dev-pwa-register-stub',
+      resolveId(id: string) {
+        if (id === 'virtual:pwa-register') {
+          return '\0virtual:pwa-register';
+        }
+        return null;
+      },
+      load(id: string) {
+        if (id === '\0virtual:pwa-register') {
+          return 'export function registerSW() { return () => Promise.resolve(); }';
+        }
+        return null;
+      },
+    });
+  }
+
+  return {
+    plugins: [
+      react(),
+      tailwindcss(),
+      ...buildPlugins,
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

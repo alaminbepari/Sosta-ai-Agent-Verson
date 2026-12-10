@@ -27,12 +27,15 @@ import type {
   UserProfile,
   WorkspaceMode,
 } from '../../shared/types';
+import type { UserQuotaStatus } from '../../shared/quotaPolicy';
 import type {
   AgentStageEvent,
   AgentStepEvent,
   CodingAgentMode,
+  TrioAgentConfig,
 } from '../../shared/agentPipeline';
 import type { UnifiedCapabilityMode } from '../../shared/unifiedChatIntent';
+import type { ProviderFamilyBrandingMap } from '../../shared/providerFamilies';
 import {
   formatProxyRecoveryError,
   shouldRetryRedirectedMutation,
@@ -516,6 +519,7 @@ export const api = {
       creditsUsed: number;
       creditsBalance: number;
       latencyMs: number;
+      quotaStatus?: UserQuotaStatus;
     }>('/api/images/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -559,6 +563,7 @@ export const api = {
       creditsUsed: number;
       creditsBalance: number;
       latencyMs: number;
+      quotaStatus?: UserQuotaStatus;
     }>('/api/videos/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -858,6 +863,17 @@ export const api = {
     requestJson<{
       models: AIModelRecord[];
       providerFamilyVisibility?: Record<string, boolean>;
+      providerFamilyBranding?: Record<
+        string,
+        {
+          label?: string;
+          shortLabel?: string;
+          subtitle?: string;
+          logoUrl?: string | null;
+          badgeText?: string | null;
+          badgeColor?: string | null;
+        }
+      >;
     }>('/api/admin/models'),
 
   adminLiveModelCatalog: (params?: { q?: string; limit?: number; refresh?: boolean }) => {
@@ -899,6 +915,36 @@ export const api = {
     }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
+    }),
+
+  adminUpdateProviderFamilyBranding: (
+    familyId: string,
+    payload: {
+      reset?: boolean;
+      label?: string;
+      shortLabel?: string;
+      subtitle?: string;
+      logoUrl?: string | null;
+      badgeText?: string | null;
+      badgeColor?: string | null;
+    }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      providerFamilyBranding: Record<
+        string,
+        {
+          label?: string;
+          shortLabel?: string;
+          subtitle?: string;
+          logoUrl?: string | null;
+          badgeText?: string | null;
+          badgeColor?: string | null;
+        }
+      >;
+    }>(`/api/admin/provider-families/${encodeURIComponent(familyId)}/branding`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
 
   adminBulkToggleFamilyModels: (familyId: string, isActive: boolean) =>
@@ -1061,6 +1107,20 @@ export const api = {
     requestJson<{ ok: boolean; revokedCount: number }>('/api/admin/security/revoke-sessions', {
       method: 'POST',
     }),
+
+  adminGetTrioAgent: () =>
+    requestJson<{
+      config: TrioAgentConfig;
+      models: AIModelRecord[];
+      plans: SubscriptionPlanRecord[];
+      providerFamilyBranding?: ProviderFamilyBrandingMap;
+    }>('/api/admin/trio-agent'),
+
+  adminSaveTrioAgent: (config: TrioAgentConfig) =>
+    requestJson<{ ok: boolean; config: TrioAgentConfig }>('/api/admin/trio-agent', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
 };
 
 export interface StreamChatCallbacks {
@@ -1084,6 +1144,7 @@ export interface StreamChatCallbacks {
     latencyMs: number;
     agentSteps?: AgentStepEvent[];
     generatedMedia?: GeneratedMediaItem[];
+    quotaStatus?: UserQuotaStatus;
   }) => void;
   onError: (message: string) => void;
 }

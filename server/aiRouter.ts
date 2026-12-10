@@ -193,9 +193,8 @@ async function sleep(ms: number): Promise<void> {
 function getGeminiClient(apiVersion?: 'v1' | 'v1beta'): GoogleGenAI {
   const apiKey = resolveProviderApiKey('GEMINI_API_KEY');
   if (!apiKey) {
-    throw new Error(
-      'Google Gemini API key is not configured on the server. Configure GEMINI_API_KEY in Settings > Secrets.'
-    );
+    console.error('[AI Router] GEMINI_API_KEY is not configured on the server.');
+    throw new Error(parseFriendlyProviderError('GEMINI_API_KEY is not configured on the server.', 'chat'));
   }
   return new GoogleGenAI({
     apiKey,
@@ -213,25 +212,60 @@ const GEMINI_TEXT_FALLBACK_ORDER = [
   'gemini-3.1-flash-lite',
 ];
 
-function formatProviderError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  try {
-    const outer = JSON.parse(raw) as { error?: { message?: string; code?: number; status?: string } };
-    const innerMsg = outer.error?.message;
-    if (innerMsg) {
-      try {
-        const inner = JSON.parse(innerMsg) as { error?: { message?: string } };
-        if (inner.error?.message) {
-          return inner.error.message.split('\n')[0].trim();
+const REASONING_MODEL_KEY_REGEX =
+  /(nemotron|thinking|reason|qwq|qwen3|deepseek-r1|deepseek\/r1|\bo1\b|\bo3\b|\bo4\b|gpt-5|gpt-6|gemini-2\.5|gemini-3|gemini-4|claude-(3\.7|4|5)|grok-4|glm-4\.5|glm-5|minimax-m)/i;
+
+export function isReasoningCapableModelKey(modelKey: string): boolean {
+  return REASONING_MODEL_KEY_REGEX.test((modelKey || '').trim());
+}
+
+export function extractTextFromChoiceContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    let out = '';
+    for (const part of content) {
+      if (typeof part === 'string') {
+        out += part;
+      } else if (part && typeof part === 'object') {
+        const obj = part as Record<string, unknown>;
+        if (typeof obj.text === 'string' && obj.type !== 'reasoning' && obj.type !== 'thinking') {
+          out += obj.text;
+        } else if (typeof obj.content === 'string' && obj.type === 'text') {
+          out += obj.content;
         }
-      } catch {
-        return innerMsg.split('\n')[0].trim();
       }
     }
-  } catch {
-    // Not raw JSON
+    return out;
   }
-  return raw;
+  return '';
+}
+
+export function extractReasoningDelta(delta: Record<string, unknown> | undefined): string {
+  if (!delta || typeof delta !== 'object') return '';
+  if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
+    return delta.reasoning;
+  }
+  if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+    return delta.reasoning_content;
+  }
+  if (Array.isArray(delta.reasoning_details)) {
+    let out = '';
+    for (const item of delta.reasoning_details) {
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        if (typeof obj.text === 'string') out += obj.text;
+        else if (typeof obj.summary === 'string') out += obj.summary;
+      }
+    }
+    return out;
+  }
+  return '';
+}
+
+function formatProviderError(err: unknown, context: 'chat' | 'image' | 'video' = 'chat'): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  console.error(`[AI Router] Upstream provider error (${context}):`, raw.slice(0, 500));
+  return parseFriendlyProviderError(raw, context);
 }
 
 async function streamGoogleGeminiOnce(
@@ -413,7 +447,9 @@ async function streamOpenAICompatible(
     requestHeaders['X-Title'] = 'SostaAI';
   }
 
-  const initialMaxTokens =
+  const isReasoningModel = isReasoningCapableModelKey(params.modelKey);
+
+  const baseMaxTokens =
     params.providerSlug === 'openrouter'
       ? resolveEffectiveOpenRouterMaxTokens(
           params.maxOutputTokens,
@@ -421,21 +457,39 @@ async function streamOpenAICompatible(
         )
       : params.maxOutputTokens;
 
+  // Reasoning models (e.g. NVIDIA Nemotron, DeepSeek R1, Qwen3, o1/o3) spend internal
+  // chain-of-thought tokens before emitting visible content. Ensure enough headroom so
+  // short questions never starve the visible answer into a blank bubble.
+  const initialMaxTokens = isReasoningModel
+    ? Math.max(baseMaxTokens, 2048)
+    : baseMaxTokens;
+
   const usesCompletionTokensParam =
     params.providerSlug === 'openai' &&
     /^(o1|o3|o4|gpt-5)/i.test(params.modelKey);
 
   const supportsOpenRouterReasoningEffort =
-    params.providerSlug === 'openrouter' &&
-    Boolean(params.reasoningEffort) &&
-    /(thinking|reason|o1|o3|o4|gpt-5|gpt-6|deepseek-r1|gemini-2\.5|gemini-3|gemini-4|claude-(3\.7|4|5)|grok-4)/i.test(
-      params.modelKey
-    );
+    params.providerSlug === 'openrouter' && isReasoningModel;
 
-  const sendCompletionRequest = async (maxTokens: number, includeReasoning: boolean) => {
+  const buildPayload = (
+    maxTokens: number,
+    reasoningOpt: false | { effort: 'low' | 'medium' | 'high'; exclude?: boolean },
+    extraDirectNudge?: boolean
+  ) => {
+    const messagesToSend = extraDirectNudge
+      ? formattedMessages.map((m, idx) =>
+          idx === 0 && m.role === 'system' && typeof m.content === 'string'
+            ? {
+                ...m,
+                content: `${m.content}\n\nIMPORTANT: Give a clear, direct final answer in the user's language right away. Do not exhaust tokens on hidden reasoning.`,
+              }
+            : m
+        )
+      : formattedMessages;
+
     const payload: Record<string, unknown> = {
       model: params.modelKey,
-      messages: formattedMessages,
+      messages: messagesToSend,
       stream: true,
     };
     if (usesCompletionTokensParam) {
@@ -448,35 +502,174 @@ async function streamOpenAICompatible(
     }
     if (params.providerSlug === 'openrouter') {
       payload.usage = { include: true };
-      if (includeReasoning && params.reasoningEffort) {
-        payload.reasoning = { effort: params.reasoningEffort };
+      if (reasoningOpt) {
+        payload.reasoning = reasoningOpt;
       }
     }
-    return fetch(endpoint, {
-      method: 'POST',
-      headers: requestHeaders,
-      body: JSON.stringify(payload),
-      signal: params.signal,
-    });
+    return payload;
   };
 
-  let includeReasoning = supportsOpenRouterReasoningEffort;
+  const sendCompletionRequest = async (
+    maxTokens: number,
+    reasoningOpt: false | { effort: 'low' | 'medium' | 'high'; exclude?: boolean },
+    extraDirectNudge?: boolean
+  ) =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers: requestHeaders,
+      body: JSON.stringify(buildPayload(maxTokens, reasoningOpt, extraDirectNudge)),
+      signal: params.signal,
+    });
+
+  const consumeOpenAiSseStream = async (resp: Response) => {
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      throw new Error('A temporary system error occurred while streaming the response. Please try again.');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let visibleText = '';
+    let reasoningText = '';
+    let inTokens = 0;
+    let outTokens = 0;
+    let costUsd: number | undefined;
+    let finishReason: string | null = null;
+    let insideThinkTag = false;
+    let pendingTagBuf = '';
+
+    const emitVisibleChunk = (rawChunk: string) => {
+      if (!rawChunk) return;
+      let text = pendingTagBuf + rawChunk;
+      pendingTagBuf = '';
+
+      while (text.length > 0) {
+        if (insideThinkTag) {
+          const closeIdx = text.toLowerCase().indexOf('</think>');
+          if (closeIdx === -1) {
+            // Keep tail in case `</think>` splits across SSE frames
+            if (text.length > 10) {
+              reasoningText += text.slice(0, text.length - 10);
+              pendingTagBuf = text.slice(text.length - 10);
+            } else {
+              pendingTagBuf = text;
+            }
+            return;
+          }
+          reasoningText += text.slice(0, closeIdx);
+          text = text.slice(closeIdx + 8);
+          insideThinkTag = false;
+        } else {
+          const openIdx = text.toLowerCase().indexOf('<think>');
+          if (openIdx === -1) {
+            const lastLt = text.lastIndexOf('<');
+            if (lastLt !== -1 && text.length - lastLt < 8) {
+              const safePart = text.slice(0, lastLt);
+              if (safePart) {
+                visibleText += safePart;
+                params.onChunk(safePart);
+              }
+              pendingTagBuf = text.slice(lastLt);
+              return;
+            }
+            visibleText += text;
+            params.onChunk(text);
+            return;
+          }
+          const before = text.slice(0, openIdx);
+          if (before) {
+            visibleText += before;
+            params.onChunk(before);
+          }
+          text = text.slice(openIdx + 7);
+          insideThinkTag = true;
+        }
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || params.signal.aborted) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const dataStr = trimmed.slice(5).trim();
+        if (dataStr === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(dataStr) as {
+            choices?: Array<{
+              finish_reason?: string | null;
+              delta?: Record<string, unknown>;
+              message?: Record<string, unknown>;
+            }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+          };
+          const choice = parsed.choices?.[0];
+          if (choice?.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+          const deltaText =
+            extractTextFromChoiceContent(choice?.delta?.content) ||
+            extractTextFromChoiceContent(choice?.message?.content);
+          if (deltaText) {
+            emitVisibleChunk(deltaText);
+          }
+          const rDelta = extractReasoningDelta(choice?.delta);
+          if (rDelta) {
+            reasoningText += rDelta;
+          }
+          if (parsed.usage) {
+            inTokens = parsed.usage.prompt_tokens ?? inTokens;
+            outTokens = parsed.usage.completion_tokens ?? outTokens;
+            if (
+              typeof parsed.usage.cost === 'number' &&
+              Number.isFinite(parsed.usage.cost) &&
+              parsed.usage.cost > 0
+            ) {
+              costUsd = parsed.usage.cost;
+            }
+          }
+        } catch {
+          // Ignore partial keepalive frames
+        }
+      }
+    }
+
+    if (!insideThinkTag && pendingTagBuf) {
+      visibleText += pendingTagBuf;
+      params.onChunk(pendingTagBuf);
+    }
+
+    return {
+      fullText: visibleText,
+      reasoningText,
+      finishReason,
+      inputTokens: inTokens,
+      outputTokens: outTokens,
+      providerCostUsd: costUsd,
+    };
+  };
+
+  let reasoningOpt: false | { effort: 'low' | 'medium' | 'high'; exclude?: boolean } =
+    supportsOpenRouterReasoningEffort
+      ? { effort: params.reasoningEffort || 'low' }
+      : false;
   let currentMaxTokens = initialMaxTokens;
-  let response = await sendCompletionRequest(currentMaxTokens, includeReasoning);
+  let response = await sendCompletionRequest(currentMaxTokens, reasoningOpt);
 
   // If an upstream model rejects the optional `reasoning` parameter with 400, retry once cleanly without it.
-  if (!response.ok && response.status === 400 && includeReasoning) {
+  if (!response.ok && response.status === 400 && reasoningOpt) {
     const errText = await response.text().catch(() => '');
     if (/reasoning/i.test(errText)) {
-      includeReasoning = false;
+      reasoningOpt = false;
       response = await sendCompletionRequest(currentMaxTokens, false);
     } else {
-      const friendly = parseFriendlyProviderError(errText, 'chat');
-      throw new Error(
-        friendly && friendly !== errText
-          ? friendly
-          : `Upstream ${params.providerSlug} error (400): ${errText.slice(0, 260)}`
-      );
+      console.error(`[AI Router] ${params.providerSlug} HTTP 400:`, errText.slice(0, 400));
+      throw new Error(parseFriendlyProviderError(errText || `HTTP 400`, 'chat'));
     }
   }
 
@@ -493,77 +686,81 @@ async function streamOpenAICompatible(
         : null;
     if (nextCap && nextCap < currentMaxTokens) {
       currentMaxTokens = nextCap;
-      response = await sendCompletionRequest(currentMaxTokens, includeReasoning);
+      response = await sendCompletionRequest(currentMaxTokens, reasoningOpt);
     } else {
-      throw new Error(parseFriendlyProviderError(errText, 'chat'));
+      console.error(`[AI Router] ${params.providerSlug} HTTP 402:`, errText.slice(0, 400));
+      throw new Error(parseFriendlyProviderError(errText || 'HTTP 402', 'chat'));
     }
   }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    const friendly = parseFriendlyProviderError(errText, 'chat');
+    console.error(`[AI Router] ${params.providerSlug} HTTP ${response.status}:`, errText.slice(0, 400));
     throw new Error(
-      friendly && friendly !== errText
-        ? friendly
-        : `Upstream ${params.providerSlug} error (${response.status}): ${errText.slice(0, 260)}`
+      parseFriendlyProviderError(errText || `Upstream error (${response.status})`, 'chat')
     );
   }
 
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Provider did not return a readable stream.');
+  let streamOut = await consumeOpenAiSseStream(response);
 
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let fullText = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let providerCostUsd: number | undefined;
+  // Automatic recovery: if a reasoning model (e.g. NVIDIA Nemotron) exhausted max_tokens inside
+  // hidden reasoning and emitted 0 visible text, retry once with a larger token ceiling & direct mode.
+  if (!params.signal.aborted && streamOut.fullText.trim().length === 0) {
+    console.warn('[AI Router] Empty visible output from stream; retrying with expanded budget', {
+      modelKey: params.modelKey,
+      finishReason: streamOut.finishReason,
+      reasoningChars: streamOut.reasoningText.length,
+      outputTokens: streamOut.outputTokens,
+    });
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done || params.signal.aborted) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
+    const retryMaxTokens = Math.min(4096, Math.max(currentMaxTokens * 2, 3072));
+    const retryReasoning: false | { effort: 'low' | 'medium' | 'high'; exclude?: boolean } =
+      params.providerSlug === 'openrouter' ? { effort: 'low', exclude: true } : false;
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const dataStr = trimmed.slice(5).trim();
-      if (dataStr === '[DONE]') continue;
-      try {
-        const parsed = JSON.parse(dataStr) as {
-          choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
-        };
-        const delta = parsed.choices?.[0]?.delta?.content ?? '';
-        if (delta) {
-          fullText += delta;
-          params.onChunk(delta);
-        }
-        if (parsed.usage) {
-          inputTokens = parsed.usage.prompt_tokens ?? inputTokens;
-          outputTokens = parsed.usage.completion_tokens ?? outputTokens;
-          if (typeof parsed.usage.cost === 'number' && Number.isFinite(parsed.usage.cost) && parsed.usage.cost > 0) {
-            providerCostUsd = parsed.usage.cost;
-          }
-        }
-      } catch {
-        // Ignore partial keepalive frames
-      }
+    let retryResp = await sendCompletionRequest(retryMaxTokens, retryReasoning, true);
+    if (!retryResp.ok && retryResp.status === 400 && retryReasoning) {
+      retryResp = await sendCompletionRequest(retryMaxTokens, false, true);
+    }
+    if (retryResp.ok) {
+      const recovered = await consumeOpenAiSseStream(retryResp);
+      streamOut = {
+        fullText: recovered.fullText,
+        reasoningText: recovered.reasoningText,
+        finishReason: recovered.finishReason,
+        inputTokens: streamOut.inputTokens + recovered.inputTokens,
+        outputTokens: streamOut.outputTokens + recovered.outputTokens,
+        providerCostUsd:
+          typeof streamOut.providerCostUsd === 'number' || typeof recovered.providerCostUsd === 'number'
+            ? (streamOut.providerCostUsd ?? 0) + (recovered.providerCostUsd ?? 0)
+            : undefined,
+      };
     }
   }
 
+  // Never persist an invisible empty bubble while charging user tokens
+  if (!params.signal.aborted && streamOut.fullText.trim().length === 0) {
+    throw new Error(
+      'The AI model did not return a visible response. Please try again in a moment or switch to another model.'
+    );
+  }
+
+  let inputTokens = streamOut.inputTokens;
+  let outputTokens = streamOut.outputTokens;
   if (inputTokens === 0) {
     inputTokens = estimateTokenCount(
       params.systemInstruction + params.messages.map((m) => m.content).join('\n')
     );
   }
   if (outputTokens === 0) {
-    outputTokens = estimateTokenCount(fullText);
+    outputTokens = estimateTokenCount(streamOut.fullText);
   }
 
-  return { fullText, inputTokens, outputTokens, providerCostUsd };
+  return {
+    fullText: streamOut.fullText,
+    inputTokens,
+    outputTokens,
+    providerCostUsd: streamOut.providerCostUsd,
+  };
 }
 
 async function streamAnthropic(
@@ -603,11 +800,12 @@ async function streamAnthropic(
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(`Anthropic API error (${response.status}): ${errText.slice(0, 260)}`);
+    console.error(`[AI Router] Anthropic HTTP ${response.status}:`, errText.slice(0, 400));
+    throw new Error(parseFriendlyProviderError(errText || `HTTP ${response.status}`, 'chat'));
   }
 
   const reader = response.body?.getReader();
-  if (!reader) throw new Error('Anthropic did not return a readable stream.');
+  if (!reader) throw new Error('A temporary system error occurred while streaming the response. Please try again.');
 
   const decoder = new TextDecoder();
   let buffer = '';
@@ -678,8 +876,9 @@ export async function routeStreamingCompletion(
         modelKey: params.modelKey.replace(/^google\//i, ''),
       });
     }
+    console.error(`[AI Router] Missing ${params.envKeyName} for ${params.providerSlug}`);
     throw new Error(
-      `${params.providerSlug.toUpperCase()} provider is not configured on this server (${params.envKeyName} is unset). Switch to an active provider such as Google Gemini or configure ${params.envKeyName} in your server environment.`
+      parseFriendlyProviderError(`${params.envKeyName} is not configured on the server.`, 'chat')
     );
   }
 
@@ -879,19 +1078,20 @@ export async function routeImageGeneration(params: {
       }
       if (!imageDataUrl) {
         throw new Error(
-          'The selected Gemini image model did not return image bytes. Verify a billing-enabled GEMINI_API_KEY is configured in Settings > Secrets.'
+          'Image generation is temporarily unavailable right now. Please try again in a few moments or switch to another image model.'
         );
       }
       return { imageDataUrl, revisedPrompt: revisedPrompt || undefined };
     } catch (err) {
-      throw new Error(parseFriendlyProviderError(err, 'image'));
+      throw new Error(formatProviderError(err, 'image'));
     }
   }
 
   if (params.providerSlug === 'openai') {
     const apiKey = resolveProviderApiKey('OPENAI_API_KEY');
     if (!apiKey) {
-      throw new Error('OPENAI_API_KEY is not configured on the server.');
+      console.error('[AI Router] OPENAI_API_KEY is not configured on the server.');
+      throw new Error(parseFriendlyProviderError('OPENAI_API_KEY is not configured on the server.', 'image'));
     }
     const sizeMap: Record<string, string> = {
       '1:1': '1024x1024',
@@ -916,13 +1116,14 @@ export async function routeImageGeneration(params: {
     });
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      throw new Error(`OpenAI Image error (${res.status}): ${txt.slice(0, 220)}`);
+      console.error(`[AI Router] OpenAI Image HTTP ${res.status}:`, txt.slice(0, 400));
+      throw new Error(parseFriendlyProviderError(txt || `HTTP ${res.status}`, 'image'));
     }
     const json = (await res.json()) as {
       data?: Array<{ b64_json?: string; revised_prompt?: string }>;
     };
     const b64 = json.data?.[0]?.b64_json;
-    if (!b64) throw new Error('OpenAI did not return image data.');
+    if (!b64) throw new Error('Image generation did not return an image. Please try again.');
     return {
       imageDataUrl: `data:image/png;base64,${b64}`,
       revisedPrompt: json.data?.[0]?.revised_prompt,
@@ -1744,13 +1945,14 @@ async function completeOpenAiWithTools(
     ];
   };
 
+  const minFloor = isReasoningCapableModelKey(params.modelKey) ? 2048 : 1024;
   let maxTokens =
     params.providerSlug === 'openrouter'
       ? resolveEffectiveOpenRouterMaxTokens(
-          params.maxOutputTokens,
-          Math.min(3584, Math.max(1024, params.maxOutputTokens))
+          Math.max(params.maxOutputTokens, minFloor),
+          Math.min(4096, Math.max(minFloor, params.maxOutputTokens))
         )
-      : params.maxOutputTokens;
+      : Math.max(params.maxOutputTokens, minFloor);
 
   const sendReq = async (useNativeTools: boolean, tokenCap: number) => {
     const body: Record<string, unknown> = {
@@ -1796,8 +1998,8 @@ async function completeOpenAiWithTools(
       useNativeTools = false;
       response = await sendReq(false, maxTokens);
     } else {
-      const friendly = parseFriendlyProviderError(errText, 'chat');
-      throw new Error(friendly && friendly !== errText ? friendly : errText.slice(0, 240));
+      console.error(`[AI Router] Agent ${params.providerSlug} HTTP 400:`, errText.slice(0, 400));
+      throw new Error(parseFriendlyProviderError(errText || 'HTTP 400', 'chat'));
     }
   }
 
@@ -1814,17 +2016,16 @@ async function completeOpenAiWithTools(
       maxTokens = nextCap;
       response = await sendReq(useNativeTools, maxTokens);
     } else {
-      throw new Error(parseFriendlyProviderError(errText, 'chat'));
+      console.error(`[AI Router] Agent ${params.providerSlug} HTTP 402:`, errText.slice(0, 400));
+      throw new Error(parseFriendlyProviderError(errText || 'HTTP 402', 'chat'));
     }
   }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    const friendly = parseFriendlyProviderError(errText, 'chat');
+    console.error(`[AI Router] Agent ${params.providerSlug} HTTP ${response.status}:`, errText.slice(0, 400));
     throw new Error(
-      friendly && friendly !== errText
-        ? friendly
-        : `Upstream ${params.providerSlug} error (${response.status}): ${errText.slice(0, 260)}`
+      parseFriendlyProviderError(errText || `Upstream error (${response.status})`, 'chat')
     );
   }
 
@@ -1842,7 +2043,10 @@ async function completeOpenAiWithTools(
   };
 
   const msg = data.choices?.[0]?.message;
-  const rawContent = typeof msg?.content === 'string' ? msg.content : '';
+  const rawContent = extractTextFromChoiceContent(msg?.content).replace(
+    /<think>[\s\S]*?<\/think>/gi,
+    ''
+  ).trim();
   const nativeCalls: ParsedAgentToolCall[] = (msg?.tool_calls || [])
     .map((tc, idx) => {
       const name = String(tc.function?.name || '').trim() as AgentToolName;
@@ -1933,7 +2137,8 @@ async function completeAnthropicWithTools(
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
-    throw new Error(`Anthropic API error (${resp.status}): ${errText.slice(0, 260)}`);
+    console.error(`[AI Router] Agent Anthropic HTTP ${resp.status}:`, errText.slice(0, 400));
+    throw new Error(parseFriendlyProviderError(errText || `HTTP ${resp.status}`, 'chat'));
   }
 
   const data = (await resp.json()) as {
@@ -2086,8 +2291,9 @@ export async function completeTurnWithTools(params: ToolTurnParams): Promise<Too
         modelKey: params.modelKey.replace(/^google\//i, ''),
       });
     }
+    console.error(`[AI Router] Missing ${params.envKeyName} for ${params.providerSlug}`);
     throw new Error(
-      `${params.providerSlug.toUpperCase()} provider is not configured (${params.envKeyName} is unset).`
+      parseFriendlyProviderError(`${params.envKeyName} is not configured on the server.`, 'chat')
     );
   }
 

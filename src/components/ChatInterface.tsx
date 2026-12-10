@@ -82,6 +82,7 @@ import {
   resolveDefaultModelForFamily,
   resolveEconomicalModelForFamily,
   type AIProviderFamilyId,
+  type ProviderFamilyBrandingMap,
   type ProviderFamilyVisibilityMap,
 } from '../lib/providerFamilyUtils';
 import { ChatMessageRow } from './ChatMessageRow';
@@ -93,6 +94,7 @@ import { ProviderBrandLogo } from './ProviderBrandLogo';
 import { ProviderSelectorDropdown } from './ProviderSelectorDropdown';
 import { ThinkingStatusIndicator } from './ThinkingStatusIndicator';
 import { VoiceChatOverlay } from './VoiceChatOverlay';
+import type { UserQuotaStatus } from '../../shared/quotaPolicy';
 
 export interface GuestQuotaState {
   used: number;
@@ -111,7 +113,11 @@ interface ChatInterfaceProps {
   conversation: Conversation | null;
   messages: ChatMessage[];
   onMessagesChange: (updater: (prev: ChatMessage[]) => ChatMessage[]) => void;
-  onConversationSynced: (conversationId: string, newCreditsBalance?: number) => void;
+  onConversationSynced: (
+    conversationId: string,
+    newCreditsBalance?: number,
+    quotaStatus?: UserQuotaStatus
+  ) => void;
   onToggleSaveConversation: (conversation: Conversation) => void;
   onOpenUpgrade: () => void;
   onNewChat?: () => void;
@@ -134,6 +140,7 @@ interface ChatInterfaceProps {
   videoStudioEnabled?: boolean;
   guestChatEnabled?: boolean;
   providerFamilyVisibility?: ProviderFamilyVisibilityMap;
+  providerFamilyBranding?: ProviderFamilyBrandingMap;
   initialDraft?: string | null;
   onInitialDraftConsumed?: () => void;
 }
@@ -222,6 +229,7 @@ export function ChatInterface({
   videoStudioEnabled = true,
   guestChatEnabled = true,
   providerFamilyVisibility,
+  providerFamilyBranding,
   initialDraft = null,
   onInitialDraftConsumed,
 }: ChatInterfaceProps) {
@@ -242,7 +250,7 @@ export function ChatInterface({
   const visibleProviderFamilies =
     chatModels.length === 0
       ? AI_PROVIDER_FAMILIES
-      : getVisibleProviderFamilies(chatModels, providerFamilyVisibility);
+      : getVisibleProviderFamilies(chatModels, providerFamilyVisibility, providerFamilyBranding);
   const firstVisibleFamilyId = visibleProviderFamilies[0]?.id || null;
   const isSelectedFamilyVisible = visibleProviderFamilies.some(
     (f) => f.id === selectedProviderFamily
@@ -270,7 +278,7 @@ export function ChatInterface({
   }, [chatModels.length, firstVisibleFamilyId, isSelectedFamilyVisible, activeModelId, onSelectModel]);
 
   const familyModels = filterModelsByProviderFamily(chatModels, selectedProviderFamily);
-  const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily);
+  const activeFamilyMeta = getProviderFamilyMeta(selectedProviderFamily, providerFamilyBranding);
   const modelCountsByFamily: Record<AIProviderFamilyId, number> = {
     chatgpt: filterModelsByProviderFamily(chatModels, 'chatgpt').length,
     gemini: filterModelsByProviderFamily(chatModels, 'gemini').length,
@@ -1321,7 +1329,11 @@ export function ChatInterface({
             setStreamingText('');
             setStreamingMedia([]);
             setIsStreaming(false);
-            onConversationSynced(summary.conversationId, summary.creditsBalance);
+            onConversationSynced(
+              summary.conversationId,
+              summary.creditsBalance,
+              summary.quotaStatus
+            );
             notifyVoiceReply(accumulated);
           },
           onError: (msg) => {
@@ -1772,7 +1784,13 @@ export function ChatInterface({
                   isGuest={isGuest}
                   variant="composer"
                   placement="top"
-                  leadingIcon={<ProviderBrandLogo family={selectedProviderFamily} size="sm" />}
+                  leadingIcon={
+                    <ProviderBrandLogo
+                      family={selectedProviderFamily}
+                      logoUrl={!isAutoModelMode ? activeModel?.logoUrl : undefined}
+                      size="sm"
+                    />
+                  }
                   label={`Select ${activeFamilyMeta.label} model`}
                   emptyText={
                     chatModels.length === 0
@@ -1944,7 +1962,9 @@ export function ChatInterface({
           )
         ) : (
           <span className="tabular-nums hidden sm:inline">
-            {user.planName} · {user.creditsBalance.toLocaleString()} credits available
+            {user.quotaStatus
+              ? `${user.planName} · ${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} chats left today`
+              : user.planName}
           </span>
         )}
       </p>
@@ -2056,7 +2076,9 @@ export function ChatInterface({
           ) : (
             <>
               <span className="hidden md:inline text-xs font-mono tabular-nums text-[#6B6B6B] dark:text-[#A1A1AA] px-2">
-                {user.creditsBalance.toLocaleString()} credits
+                {user.quotaStatus
+                  ? `${user.quotaStatus.dailyChatRemaining}/${user.quotaStatus.dailyChatLimit} today`
+                  : user.planName}
               </span>
               {conversation && (
                 <button

@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AIModelRecord, MediaGalleryItem, UserProfile } from '../../shared/types';
+import type { UserQuotaStatus } from '../../shared/quotaPolicy';
 import { api } from '../lib/api';
 import { auth } from '../lib/firebase';
 import { deleteFirestoreVideoRecord, saveFirestoreVideoRecord } from '../lib/firestoreSync';
@@ -49,7 +50,7 @@ export interface PendingVideoStartFrame {
 interface VideoStudioProps {
   user: UserProfile | null;
   models: AIModelRecord[];
-  onCreditsUpdated: (newBalance: number) => void;
+  onCreditsUpdated: (newBalance: number, quotaStatus?: UserQuotaStatus) => void;
   onOpenUpgrade: () => void;
   onOpenAuth: (mode?: 'login' | 'register', reason?: string) => void;
   pendingStartFrame?: PendingVideoStartFrame | null;
@@ -454,7 +455,7 @@ export function VideoStudio({
         }).catch(() => {});
       }
 
-      onCreditsUpdated(res.creditsBalance);
+      onCreditsUpdated(res.creditsBalance, res.quotaStatus);
       setExtendingClip(null);
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -550,7 +551,13 @@ export function VideoStudio({
             </p>
           </div>
           <div className="text-xs font-mono tabular-nums text-[#5C5C5C] dark:text-[#A1A1AA] whitespace-nowrap shrink-0">
-            {user ? `Balance: ${user.creditsBalance.toLocaleString()} credits` : 'Sign in to generate'}
+            {user
+              ? user.quotaStatus
+                ? user.quotaStatus.monthlyVideosLimit > 0
+                  ? `Videos: ${user.quotaStatus.monthlyVideosRemaining}/${user.quotaStatus.monthlyVideosLimit} mo · ${user.quotaStatus.weeklyVideosRemaining}/${user.quotaStatus.weeklyVideosLimit} wk`
+                  : 'Upgrade for Video Studio'
+                : `${user.planName} Plan`
+              : 'Sign in to generate'}
           </div>
         </div>
 
