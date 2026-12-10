@@ -1511,15 +1511,18 @@ export function SettingsProfileView({
               className="rounded-xl border border-slate-200 dark:border-[#1E2436] bg-white dark:bg-[#10131C] p-6 space-y-4"
             >
               <div>
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Default Model for New Chats
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Default &amp; Background AI Model
                 </span>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+                  Used automatically for new chats, background Auto routing, Writing Agent, and built-in workspace tasks.
+                </p>
                 <ModelSelectorDropdown
                   models={models.filter((m) => isChatCapableModel(m))}
                   selectedModelId={defaultModelId}
                   onSelectModel={setDefaultModelId}
                   variant="field"
-                  label="Default Model for New Chats"
+                  label="Default & Background AI Model"
                   emptyText="No active chat models"
                 />
               </div>

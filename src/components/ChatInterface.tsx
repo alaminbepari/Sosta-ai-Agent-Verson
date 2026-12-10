@@ -1465,6 +1465,19 @@ export function ChatInterface({
     setEditingMessageId(null);
   }, []);
 
+  const handleMessageFeedback = useCallback(
+    (msg: ChatMessage, rating: 'like' | 'dislike') => {
+      const nextRating: 'like' | 'dislike' | null = msg.feedback === rating ? null : rating;
+      onMessagesChange((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, feedback: nextRating } : m))
+      );
+      if (!isGuest && msg.id && !msg.id.startsWith('guest-') && !msg.id.startsWith('aborted-')) {
+        void api.submitMessageFeedback(msg.id, nextRating).catch(() => {});
+      }
+    },
+    [isGuest, onMessagesChange]
+  );
+
   const handleRegenerate = () => {
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
     if (!lastUser) return;
@@ -2334,6 +2347,7 @@ export function ChatInterface({
                       onSaveEdit={stableSaveEdit}
                       onCopy={handleCopyMessage}
                       onRegenerate={stableRegenerate}
+                      onFeedback={handleMessageFeedback}
                     />
                     {msgArtifacts.length > 0 && (
                       <div className="flex flex-wrap gap-2 pl-1">

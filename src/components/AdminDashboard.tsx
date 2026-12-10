@@ -5234,6 +5234,34 @@ export function AdminDashboard({
                           }))}
                       />
                     </div>
+                    <div>
+                      <label htmlFor="sys-background-model" className="block text-xs mb-1 text-slate-500">
+                        App Background AI Model (Agent &amp; Auto Mode)
+                      </label>
+                      <CustomSelectDropdown
+                        id="sys-background-model"
+                        ariaLabel="App Background AI Model"
+                        value={settings.backgroundModelId || 'auto'}
+                        onChange={(val) =>
+                          setSettings({ ...settings, backgroundModelId: val })
+                        }
+                        options={[
+                          {
+                            value: 'auto',
+                            label: 'Auto (Smart Brain Cost-Saver Router)',
+                          },
+                          ...models
+                            .filter((m) => m.isActive && isChatCapableModel(m))
+                            .map((m) => ({
+                              value: m.id,
+                              label: m.displayName,
+                            })),
+                        ]}
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        Choose which AI model runs silently in the background for Auto Mode, Web Agent research, and AI Writing Agent tasks.
+                      </p>
+                    </div>
                   </div>
 
                   {/* Maintenance & Announcement */}

@@ -498,6 +498,15 @@ export const api = {
       method: 'DELETE',
     }),
 
+  submitMessageFeedback: (messageId: string, feedback: 'like' | 'dislike' | null) =>
+    requestJson<{ ok: boolean; feedback: 'like' | 'dislike' | null }>(
+      `/api/messages/${encodeURIComponent(messageId)}/feedback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ feedback }),
+      }
+    ),
+
   generateImage: (
     payload: {
       prompt: string;

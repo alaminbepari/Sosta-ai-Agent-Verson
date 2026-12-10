@@ -101,6 +101,7 @@ export interface ChatMessage {
   inputTokens: number;
   outputTokens: number;
   creditsCharged: number;
+  feedback?: 'like' | 'dislike' | null;
   agentSteps?: AgentStepEvent[];
   generatedMedia?: GeneratedMediaItem[];
   createdAt: string;
@@ -276,6 +277,7 @@ export interface RuntimeConfigMap {
   videoStudioEnabled: boolean;
   fileUploadEnabled: boolean;
   defaultNewUserModelId: string;
+  backgroundModelId?: string;
   voiceServerAvailable?: boolean;
   openrouterProfitMarginPercent?: number;
   smartBrainMode?: 'same_family' | 'cross_provider' | 'off';

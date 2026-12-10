@@ -390,6 +390,9 @@ export function initDatabase(): void {
   if (!msgColNames.has('generated_media_json')) {
     db.exec("ALTER TABLE messages ADD COLUMN generated_media_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!msgColNames.has('feedback')) {
+    db.exec('ALTER TABLE messages ADD COLUMN feedback TEXT;');
+  }
 
   seedInitialCatalog();
 }
@@ -2866,6 +2869,7 @@ export function getRuntimeConfig() {
     videoStudioEnabled: raw.videoStudioEnabled !== 'false',
     fileUploadEnabled: raw.fileUploadEnabled !== 'false',
     defaultNewUserModelId: raw.defaultNewUserModelId?.trim() || 'mdl-or-gpt6-luna',
+    backgroundModelId: raw.backgroundModelId?.trim() || 'auto',
     openrouterProfitMarginPercent: clampProfitMarginPercent(
       raw.openrouterProfitMarginPercent ?? DEFAULT_OPENROUTER_PROFIT_MARGIN_PERCENT
     ),

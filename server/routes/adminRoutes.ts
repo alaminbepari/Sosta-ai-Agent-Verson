@@ -2111,6 +2111,7 @@ const settingsSchema = z.object({
   videoStudioEnabled: z.boolean().optional(),
   fileUploadEnabled: z.boolean().optional(),
   defaultNewUserModelId: z.string().min(1).max(120).optional(),
+  backgroundModelId: z.string().min(1).max(120).optional(),
   openrouterProfitMarginPercent: z.number().min(0).max(85).optional(),
   smartBrainMode: z.enum(['same_family', 'cross_provider', 'off']).optional(),
   globalSystemPrompt: z.string().max(2000).optional(),
@@ -2176,6 +2177,9 @@ adminRouter.patch('/settings', (req, res) => {
     }
     if (d.defaultNewUserModelId !== undefined) {
       upsert.run('defaultNewUserModelId', d.defaultNewUserModelId.trim(), nowIso);
+    }
+    if (d.backgroundModelId !== undefined) {
+      upsert.run('backgroundModelId', d.backgroundModelId.trim() || 'auto', nowIso);
     }
     if (typeof d.openrouterProfitMarginPercent === 'number') {
       upsert.run(

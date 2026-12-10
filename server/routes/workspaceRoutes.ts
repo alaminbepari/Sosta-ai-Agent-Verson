@@ -723,6 +723,35 @@ workspaceRouter.post('/chat/guest-stream', aiRateLimit, async (req, res) => {
     }
   }
 
+  // Apply explicit Admin-configured Background AI Model for guest Auto / Writing tasks when eligible
+  const configuredGuestBgId = runtime.backgroundModelId?.trim();
+  if (
+    configuredGuestBgId &&
+    configuredGuestBgId !== 'auto' &&
+    (parsed.data.autoMode || effectiveGuestMode === 'writing')
+  ) {
+    const bgRow = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
+      )
+      .get(configuredGuestBgId) as Record<string, unknown> | undefined;
+    if (bgRow) {
+      const bgCandidate = mapModelRow(bgRow);
+      if (
+        isGuestEligibleModel(bgCandidate) &&
+        validateStudioModelAvailability(bgCandidate, 'chat').valid &&
+        isModelVisibleForFamilySettings(bgCandidate, runtime.providerFamilyVisibility)
+      ) {
+        effectiveModelRow = bgRow;
+        model = bgCandidate;
+      }
+    }
+  }
+
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1196,6 +1225,8 @@ workspaceRouter.get('/conversations/:id', requireAuth, (req, res) => {
     inputTokens: Number(m.input_tokens),
     outputTokens: Number(m.output_tokens),
     creditsCharged: Number(m.credits_charged),
+    feedback:
+      m.feedback === 'like' || m.feedback === 'dislike' ? (m.feedback as 'like' | 'dislike') : null,
     agentSteps: (() => {
       try {
         const parsedSteps = JSON.parse(String(m.agent_steps_json || '[]'));
@@ -1339,6 +1370,38 @@ workspaceRouter.delete('/conversations/:id', requireAuth, (req, res) => {
     return;
   }
   res.json({ ok: true });
+});
+
+const messageFeedbackSchema = z.object({
+  feedback: z.enum(['like', 'dislike']).nullable(),
+});
+
+workspaceRouter.post('/messages/:id/feedback', requireAuth, (req, res) => {
+  const parsed = messageFeedbackSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid feedback payload.' });
+    return;
+  }
+
+  const owned = db
+    .prepare(
+      `SELECT m.id
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.id = ? AND c.user_id = ? AND m.role = 'assistant'`
+    )
+    .get(req.params.id, req.authUser!.id) as { id: string } | undefined;
+
+  if (!owned) {
+    res.status(404).json({ error: 'Assistant message not found.' });
+    return;
+  }
+
+  db.prepare('UPDATE messages SET feedback = ? WHERE id = ?').run(
+    parsed.data.feedback,
+    req.params.id
+  );
+  res.json({ ok: true, feedback: parsed.data.feedback });
 });
 
 // Streaming Multi-Model Chat Route (SSE)
@@ -1657,6 +1720,37 @@ workspaceRouter.post('/chat/stream', requireAuth, aiRateLimit, async (req, res) 
     if (matched) {
       effectiveModelRow = matched.row;
       effectiveModel = matched.model;
+    }
+  }
+
+  // Apply explicit Admin-configured Background AI Model for Auto mode & Background Agent tasks
+  const configuredBgId = runtimeCfg.backgroundModelId?.trim();
+  if (
+    configuredBgId &&
+    configuredBgId !== 'auto' &&
+    (parsed.data.autoMode || effectiveAuthMode === 'writing')
+  ) {
+    const bgRow = db
+      .prepare(
+        `SELECT m.*, p.slug as provider_slug, p.name as provider_name, p.base_url,
+                p.env_key_name, p.is_active as provider_active, p.max_retries
+         FROM ai_models m
+         JOIN ai_providers p ON p.id = m.provider_id
+         WHERE m.id = ? AND m.is_active = 1 AND p.is_active = 1`
+      )
+      .get(configuredBgId) as Record<string, unknown> | undefined;
+    if (bgRow) {
+      const bgCandidate = mapModelRow(bgRow, plan);
+      const bgAccess = canAccessModel(plan, bgCandidate);
+      const bgAvail = validateStudioModelAvailability(bgCandidate, 'chat');
+      const bgFamilyOk = isModelVisibleForFamilySettings(
+        bgCandidate,
+        runtimeCfg.providerFamilyVisibility
+      );
+      if (bgAvail.valid && bgFamilyOk && (bgAccess.allowed || req.authUser?.role === 'admin')) {
+        effectiveModelRow = bgRow;
+        effectiveModel = bgCandidate;
+      }
     }
   }
 
